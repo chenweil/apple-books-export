@@ -7,14 +7,22 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// 首版唯一支持的 Speech Provider。
+use crate::speech::provider::{CredentialKind, SpeechProvider, SUPPORTED_PROVIDERS};
+
+/// 首版默认的 Speech Provider；配置里换 provider 不改变「首版默认」这个事实来源。
 pub const SENSEAUDIO_PROVIDER: &str = "senseaudio";
-/// 首版默认 TTS 模型。
+/// MiniMax provider 名。
+pub const MINIMAX_PROVIDER: &str = "minimax";
+/// 首版默认 TTS 模型（SenseAudio）。
 pub const DEFAULT_MODEL: &str = "sensenova-tts-2.0";
-/// ADR 0007 规定的默认音色。
+/// ADR 0007 规定的 SenseAudio 默认音色。
 pub const DEFAULT_VOICE_ID: &str = "male_0004_a";
 /// 默认 API Key 环境变量名；配置文件只保存这个名字，永远不保存密钥本身。
 pub const DEFAULT_API_KEY_ENV: &str = "SENSEAUDIO_API_KEY";
+/// MiniMax 按量计费 API Key（API 积分）的默认环境变量名。
+pub const DEFAULT_API_KEY_ENV_MINIMAX: &str = "MINIMAX_API_KEY";
+/// MiniMax 订阅 Key 的默认环境变量名。
+pub const DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION: &str = "MINIMAX_SUBSCRIPTION_KEY";
 
 /// `speed` 的合法范围（百分之一单位）。
 pub const SPEED_MIN_X100: i32 = 50;
@@ -104,6 +112,10 @@ pub enum ProfileErrorReason {
     InvalidFormat,
     /// 不是首版支持的 Speech Provider。
     UnsupportedProvider,
+    /// 该 provider 不支持凭证种类选择（只有 MiniMax 支持）。
+    UnsupportedCredential,
+    /// 不是受支持的凭证种类。
+    InvalidCredential,
     /// 存储的音频规格不是首版固定规格。
     UnsupportedAudioSetting,
     /// 磁盘上的配置不是可解析的 Voice Profile。
@@ -122,6 +134,8 @@ impl ProfileErrorReason {
             Self::OutOfRange => "out_of_range",
             Self::InvalidFormat => "invalid_format",
             Self::UnsupportedProvider => "unsupported_provider",
+            Self::UnsupportedCredential => "unsupported_credential",
+            Self::InvalidCredential => "invalid_credential",
             Self::UnsupportedAudioSetting => "unsupported_audio_setting",
             Self::StoredConfigInvalid => "stored_config_invalid",
         }
@@ -143,12 +157,22 @@ pub struct ProfileError {
 const VALUE_PREVIEW_CHARS: usize = 64;
 
 impl ProfileError {
-    fn new(field: Option<&'static str>, reason: ProfileErrorReason, value: Option<&str>) -> Self {
+    /// 构造一个结构化校验错误。
+    pub(crate) fn new(field: Option<&'static str>, reason: ProfileErrorReason, value: Option<&str>) -> Self {
         Self {
             field,
             reason,
             value: value.map(|value| value.chars().take(VALUE_PREVIEW_CHARS).collect()),
         }
+    }
+
+    /// 一个本地配置里无法识别的 Speech Provider 名。
+    pub fn unsupported_provider(raw: &str) -> Self {
+        Self::new(
+            Some("provider"),
+            ProfileErrorReason::UnsupportedProvider,
+            Some(raw),
+        )
     }
 
     /// 磁盘上的配置无法被解析成 Voice Profile。
@@ -163,6 +187,11 @@ impl ProfileError {
     /// 面向人类的说明。
     pub fn message(&self) -> String {
         let field = self.field.unwrap_or("voice profile");
+        let provider = SUPPORTED_PROVIDERS
+            .iter()
+            .find(|provider| provider.supports_credential_selection())
+            .map(|provider| provider.as_str())
+            .unwrap_or("minimax");
         let got = self
             .value
             .as_deref()
@@ -187,8 +216,19 @@ impl ProfileError {
             }
             ProfileErrorReason::InvalidFormat => format!("{field} has an invalid format{got}"),
             ProfileErrorReason::UnsupportedProvider => format!(
-                "speech provider{got} is not supported by this version; the only supported provider is '{SENSEAUDIO_PROVIDER}'"
+                "speech provider{got} is not supported; supported providers are {}",
+                SUPPORTED_PROVIDERS
+                    .iter()
+                    .map(|provider| provider.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
+            ProfileErrorReason::UnsupportedCredential => format!(
+                "speech provider '{provider}'{got} does not support choosing a credential kind"
+            ),
+            ProfileErrorReason::InvalidCredential => {
+                "credential must be one of: api_points, subscription".to_string()
+            }
             ProfileErrorReason::UnsupportedAudioSetting => format!(
                 "stored audio settings are not supported by this version; expected {AUDIO_FORMAT}/{AUDIO_SAMPLE_RATE}Hz/{AUDIO_BITRATE}bps/{AUDIO_CHANNEL} channels"
             ),
@@ -511,7 +551,8 @@ impl Default for VoiceProfile {
 impl VoiceProfile {
     /// 本地结构、范围与固定音频规格校验。不访问网络，也不读写磁盘。
     pub fn validate(&self) -> ProfileResult<()> {
-        if self.provider != SENSEAUDIO_PROVIDER {
+        // 未知 provider 在这里就被拒：产品层不能拿一个无法分发的渠道名去调供应商。
+        if SpeechProvider::parse(&self.provider).is_none() {
             return Err(ProfileError::new(
                 Some("provider"),
                 ProfileErrorReason::UnsupportedProvider,
@@ -581,6 +622,36 @@ pub struct ProfileDraft {
     pub pitch: Option<String>,
     /// 覆盖 API Key 环境变量名。
     pub api_key_env: Option<String>,
+    /// 覆盖凭证种类（`api_points` / `subscription`）。`None` 表示沿用当前配置。
+    pub credential: Option<String>,
+}
+
+/// 解析凭证种类，并检查该 provider 是否真的支持这种选择。
+///
+/// 单独抽出来是因为这条规则必须**在联网和落盘之前**生效：SenseAudio 只有一个 Bearer 头，
+/// 静默接受 `--credential subscription` 会让用户以为配额切换了，实际毫无作用。
+pub fn resolve_credential(
+    provider: &str,
+    raw: &str,
+) -> ProfileResult<CredentialKind> {
+    const FIELD: &'static str = "credential";
+    let speech_provider = SpeechProvider::parse(provider);
+    let kind = CredentialKind::parse(raw).ok_or_else(|| {
+        ProfileError::new(
+            Some(FIELD),
+            ProfileErrorReason::InvalidCredential,
+            Some(raw),
+        )
+    })?;
+    let supported = speech_provider.is_some_and(|provider| provider.supports_credential_selection());
+    if !supported {
+        return Err(ProfileError::new(
+            Some(FIELD),
+            ProfileErrorReason::UnsupportedCredential,
+            Some(raw),
+        ));
+    }
+    Ok(kind)
 }
 
 /// 把覆盖项合并进当前 Profile 并做本地校验。
@@ -614,8 +685,14 @@ fn resolve_profile_with_options(
         Some(ref provider) => parse_exact_string(provider, "provider")?,
         None => current.provider.clone(),
     };
+    // 换 provider 而没显式给 model 时必须回落成新 provider 的默认模型：沿用上一家的
+    // 模型名会让请求带着一个对方根本不认识的 model 发出去，错误信息还指向别处。
+    let provider_changed = provider != current.provider;
     let model = match draft.model {
         Some(ref model) => parse_exact_string(model, "model")?,
+        None if provider_changed => SpeechProvider::parse(&provider)
+            .map(|provider| provider.default_model().to_string())
+            .unwrap_or_else(|| current.model.clone()),
         None => current.model.clone(),
     };
     let voice_id = match draft.voice_id {
@@ -629,12 +706,15 @@ fn resolve_profile_with_options(
         }
         None => current.voice_id.clone(),
     };
+    // 展示标签属于某一个 provider 的音色；换渠道后沿用旧标签只会显示一个对不上号的选项。
     let emotion_label = match draft.emotion_label {
         Some(ref label) => Some(parse_exact_string(label, "emotion_label")?),
+        None if provider_changed => None,
         None => current.emotion_label.clone(),
     };
     let style_label = match draft.style_label {
         Some(ref label) => Some(parse_exact_string(label, "style_label")?),
+        None if provider_changed => None,
         None => current.style_label.clone(),
     };
     let speed = match draft.speed {
@@ -1115,5 +1195,98 @@ mod tests {
         for (reason, expected) in cases {
             assert_eq!(reason.as_str(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_provider_tests {
+    use super::*;
+
+    fn draft_with_provider(provider: &str) -> ProfileDraft {
+        ProfileDraft {
+            provider: Some(provider.to_string()),
+            voice_id: Some("male-qn-qingse".to_string()),
+            ..ProfileDraft::default()
+        }
+    }
+
+    #[test]
+    fn switching_provider_resets_the_model_instead_of_carrying_the_old_one() {
+        // 带着上一家的模型名发请求，供应商只会回一句「不认识这个 model」，错误指向错误的地方。
+        let resolved =
+            resolve_profile(&VoiceProfile::default(), &draft_with_provider("minimax")).expect("switch");
+        assert_eq!(resolved.provider, MINIMAX_PROVIDER);
+        assert_eq!(resolved.model, "speech-2.8-hd");
+    }
+
+    #[test]
+    fn an_explicit_model_still_wins_over_the_provider_default() {
+        let draft = ProfileDraft {
+            provider: Some(MINIMAX_PROVIDER.to_string()),
+            model: Some("speech-2.8-turbo".to_string()),
+            voice_id: Some("male-qn-qingse".to_string()),
+            ..ProfileDraft::default()
+        };
+        let resolved = resolve_profile(&VoiceProfile::default(), &draft).expect("explicit model");
+        assert_eq!(resolved.model, "speech-2.8-turbo");
+    }
+
+    #[test]
+    fn switching_provider_clears_display_labels_that_belonged_to_the_old_voice() {
+        let mut current = VoiceProfile::default();
+        current.emotion_label = Some("cheerful".to_string());
+        current.style_label = Some("news".to_string());
+
+        let resolved = resolve_profile(&current, &draft_with_provider("minimax")).expect("switch");
+        assert_eq!(resolved.emotion_label, None);
+        assert_eq!(resolved.style_label, None);
+    }
+
+    #[test]
+    fn staying_on_the_same_provider_preserves_the_model_and_labels() {
+        let mut current = VoiceProfile::default();
+        current.model = "sensenova-tts-2.0".to_string();
+        current.emotion_label = Some("cheerful".to_string());
+
+        let draft = ProfileDraft {
+            voice_id: Some("female_0033_b".to_string()),
+            ..ProfileDraft::default()
+        };
+        let resolved = resolve_profile(&current, &draft).expect("same provider");
+        assert_eq!(resolved.model, "sensenova-tts-2.0");
+        assert_eq!(resolved.emotion_label.as_deref(), Some("cheerful"));
+    }
+
+    #[test]
+    fn every_supported_provider_name_passes_validation() {
+        for provider in SUPPORTED_PROVIDERS {
+            let mut profile = VoiceProfile::default();
+            profile.provider = provider.as_str().to_string();
+            profile.model = provider.default_model().to_string();
+            profile
+                .validate()
+                .unwrap_or_else(|error| panic!("{provider} rejected: {}", error.message()));
+        }
+    }
+
+    #[test]
+    fn credential_selection_is_accepted_for_minimax_and_refused_elsewhere() {
+        assert_eq!(
+            resolve_credential(MINIMAX_PROVIDER, "subscription").expect("minimax subscription"),
+            CredentialKind::Subscription
+        );
+        assert_eq!(
+            resolve_credential(MINIMAX_PROVIDER, "api_points").expect("minimax api points"),
+            CredentialKind::ApiPoints
+        );
+
+        // SenseAudio 只有一个 Bearer 凭证：接受这个参数会让用户以为配额切了，实际没有。
+        let error = resolve_credential(SENSEAUDIO_PROVIDER, "subscription")
+            .expect_err("senseaudio has no credential choice");
+        assert_eq!(error.reason, ProfileErrorReason::UnsupportedCredential);
+        assert_eq!(error.field, Some("credential"));
+
+        let error = resolve_credential(MINIMAX_PROVIDER, "prepaid").expect_err("unknown kind");
+        assert_eq!(error.reason, ProfileErrorReason::InvalidCredential);
     }
 }

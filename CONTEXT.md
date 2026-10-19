@@ -20,6 +20,10 @@ A locally valid Voice Profile whose voice availability could not be checked agai
 
 An external service that turns selected Annotation content into a Speech Clip. Each Speech Provider owns its available voices and control vocabulary; the product does not promise that a Voice Profile is portable between providers.
 
+## Speech Credential
+
+The key a Speech Provider request authenticates with. Within one provider it may come in more than one kind — a pay-as-you-go API key or a subscription key — that are indistinguishable on the wire and differ only in which account is charged. A Speech Credential does not change what a clip sounds like, so it is not part of a Voice Profile and does not affect a clip's identity.
+
 ## Speech Text
 
 The exact highlighted passage or personal note chosen for a Speech Clip after line-ending and boundary-whitespace normalization. It remains ordinary content rather than provider control markup and is not automatically edited, translated, summarized, or paraphrased.

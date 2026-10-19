@@ -255,6 +255,11 @@ struct SpeechProfileReceipt: Decodable {
     let profile: SpeechProfile
     /// The *name* of the environment variable, never its value.
     let apiKeyEnv: String?
+    /// Which wallet is currently charged: `api_points` or `subscription`.
+    ///
+    /// Optional because a channel that offers no choice still reports one, and
+    /// an older binary will not report any -- the app must not stall on it.
+    let credential: String?
     let configPath: String?
     let warnings: [SpeechWarning]?
 
@@ -262,6 +267,7 @@ struct SpeechProfileReceipt: Decodable {
         case operation
         case profile
         case apiKeyEnv = "api_key_env"
+        case credential
         case configPath = "config_path"
         case warnings
     }

@@ -31,6 +31,10 @@ pub struct SpeechProfileReceipt {
     pub profile: SpeechProfileDto,
     /// API Key 的环境变量名；密钥值永远不出现在这里。
     pub api_key_env: String,
+    /// 当前使用的凭证种类：`api_points` 或 `subscription`。
+    ///
+    /// 机器消费者据此知道「这台机器当前用哪种钱包付费」，但拿不到任何密钥值。
+    pub credential: String,
     /// 非秘密配置文件的绝对路径。
     pub config_path: String,
     /// 结构化 warning。
@@ -215,6 +219,7 @@ impl SpeechProfileResponse {
                 operation: operation.as_str(),
                 profile: SpeechProfileDto::from(&config.profile),
                 api_key_env: config.api_key_env.clone(),
+                credential: config.credential.as_str().to_string(),
                 config_path: config_path.to_string_lossy().into_owned(),
                 warnings,
             },
@@ -889,6 +894,7 @@ pub const STABLE_SPEECH_ERROR_CODES: &[&str] = &[
     // provider 语义。
     "SPEECH_AUTH_FAILED",
     "SPEECH_RATE_LIMITED",
+    "SPEECH_QUOTA_EXHAUSTED",
     "SPEECH_PROVIDER_FAILED",
     "SPEECH_RESULT_UNKNOWN",
     "SPEECH_AUDIO_INVALID",

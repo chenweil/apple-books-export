@@ -6,6 +6,32 @@
 
 ## Unreleased
 
+### 语音：新增 MiniMax 渠道，SenseAudio 保留
+
+SenseAudio 服务异常后，语音生成需要一个可切换的备选渠道。现在支持
+**SenseAudio** 与 **MiniMax** 两个供应商，设置页和 CLI 都能切换：
+
+```bash
+apple-books-exporter speech voices --provider minimax          # 先看目标渠道的音色
+apple-books-exporter speech profile set --provider minimax --voice-id male-qn-qingse
+apple-books-exporter speech profile set --credential subscription --voice-id male-qn-qingse
+```
+
+- `speech voices --provider` 是**只读**的：它能看另一个渠道有哪些音色，但不写配置。
+  这是切换的前提——`profile set` 要求音色对目标渠道可用，没有它就无法先看再选；
+- MiniMax 支持在**按量计费 API Key**（`MINIMAX_API_KEY`）与**订阅 Key**
+  （`MINIMAX_SUBSCRIPTION_KEY`）之间切换。两者在 HTTP 层是同一个 Bearer 头，
+  区别只在计费侧，因此不需要两套请求路径；
+- 切换渠道或计费方式时，`api_key_env` 会跟着切到对应默认值；**用户显式指定的变量名
+  不会被自动覆盖**；
+- MiniMax 把鉴权失败、限流和额度耗尽都放在 HTTP 200 的 `base_resp` 里，现在按状态码
+  分类，新增稳定错误码 `SPEECH_QUOTA_EXHAUSTED`（按量余额不足 / M Plan 额度用尽）。
+  它是**明确拒绝而非不确定结果**，重放不会重复计费；
+- 换渠道且未显式给 `--model` 时回落到新渠道默认模型，并清空属于旧音色的情感/风格标签；
+- 配置新增 `credential` 字段，缺失时按按量计费处理，旧配置文件照常可读。
+
+决策见 [ADR 0010](docs/adr/0010-second-speech-provider-and-credential-selection.md)。
+
 ### enrich：接 MiniMax M 系列不再吐出带 `<think>` 的响应
 
 MiniMax 的 OpenAI 兼容端点默认把 thinking 内嵌在 `choices[0].message.content` 里

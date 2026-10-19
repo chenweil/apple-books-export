@@ -2497,6 +2497,7 @@ mod tests {
         let store = SpeechStore::from_home(home.path());
         store
             .save_config(&crate::speech::SpeechConfig {
+                credential: crate::speech::provider::CredentialKind::ApiPoints,
                 api_key_env: crate::speech::profile::DEFAULT_API_KEY_ENV.to_string(),
                 profile: VoiceProfile::default(),
                 cache_budget_bytes: budget_bytes,

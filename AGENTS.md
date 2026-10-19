@@ -14,6 +14,9 @@ Tauri Legacy GUI 源码已删除（issue #43）。需要取回时用标签
 - **AppKit GUI**: Swift + AppKit (`appkit/`),main 上的正式图形界面,受 `appkit` CI job 门禁覆盖
 - **Tauri Legacy GUI**: Tauri 2 + Svelte,源码已删除(issue #43);回滚锚点 `legacy/tauri-gui-mainline`
 - **AI 增强**: 支持多 LLM provider (OpenAI 兼容),通过 `provider.rs` 调用
+- **语音合成**: 多 Speech Provider(SenseAudio / MiniMax),`src/speech/provider.rs` 是供应商中立层,
+  `SpeechAdapter` 按 `profile.provider` 分发;凭证种类(`api_points` / `subscription`)存在
+  `SpeechConfig` 而**不在** `VoiceProfile` —— 付费方式不改变音频身份
 - **图片卡片**: `card.rs` 生成 Markdown/图片卡片
 - **数据源**: Apple Books SQLite 数据库 (`~/Library/Containers/com.apple.iBooksX/`)
 
@@ -32,6 +35,12 @@ src/                    # CLI 核心
 ├── provider.rs         # LLM API 调用
 ├── models.rs           # 数据结构
 └── utils.rs            # 工具函数
+
+src/speech/               # 语音生成(TTS)
+├── provider.rs           # 供应商中立层:ProviderError/目录缓存/分发入口
+├── senseaudio.rs         # SenseAudio adapter
+├── minimax.rs            # MiniMax adapter
+└── mod.rs                # use case + SpeechAdapter
 
 src-tauri/ 与 Svelte 前端  # Tauri Legacy GUI,已删除(issue #43)
                               # 回滚锚点:标签 legacy/tauri-gui-mainline -> 6bac3e5
