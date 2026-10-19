@@ -467,8 +467,8 @@ async fn main() {
             base_url,
             api_key,
             model,
-            provider: _,
-        } => cmd_config(&cli.config, base_url, api_key, model),
+            provider,
+        } => cmd_config(&cli.config, base_url, api_key, model, provider),
     };
 
     if let Err(error) = result {
@@ -1908,28 +1908,42 @@ fn cmd_cache(config_path: &PathBuf, book: usize) -> anyhow::Result<()> {
 fn cmd_config(
     config_path: &PathBuf,
     base_url: Option<String>,
-    model: Option<String>,
     api_key: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
 ) -> anyhow::Result<()> {
     println!("配置命令");
 
     // 读取现有配置
     let mut config = load_config(Some(config_path.as_path()))?;
 
-    // 更新配置
+    // 只在真的带了参数时才写盘。一个参数都不带的 `config` 语义是「看配置」，
+    // 而它此前也会回写：既无必要，又因为结构体少了几个键而静默丢掉它们
+    // （见 `ExtraFields`）。没有要改的东西就不落盘 —— 只读命令不该写文件。
+    let mut changed = false;
     if let Some(url) = base_url {
         config.llm.base_url = url;
+        changed = true;
     }
     if let Some(m) = model {
         config.llm.model = m;
+        changed = true;
     }
     if let Some(key) = api_key {
         config.llm.api_key = key;
+        changed = true;
+    }
+    if let Some(p) = provider {
+        config.llm.provider = p;
+        changed = true;
     }
 
-    // 保存配置
-    save_config(&config, Some(config_path.as_path()))?;
-    println!("配置已保存！\n");
+    if changed {
+        save_config(&config, Some(config_path.as_path()))?;
+        println!("配置已保存！\n");
+    } else {
+        println!("未提供任何选项，仅展示当前配置（未写入文件）。\n");
+    }
 
     // 显示当前配置（api_key 隐藏显示）
     println!("当前配置：");
