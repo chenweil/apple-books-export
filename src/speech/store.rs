@@ -12,6 +12,7 @@ use crate::speech::profile::{
     parse_api_key_env, ProfileError, ProfileVerification, VerificationStatus, VoiceProfile,
     DEFAULT_API_KEY_ENV,
 };
+use crate::speech::provider::CredentialKind;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -32,7 +33,16 @@ const CONFIG_TMP_FILE_NAME: &str = "config.json.tmp";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechConfig {
     /// API Key 的环境变量**名**；密钥值永远不落盘。
+    ///
+    /// 它属于当前 provider + [`SpeechConfig::credential`] 的组合：切换其中任何一个都要
+    /// 显式更新这里，不允许「换了渠道却还在读上一家的环境变量」。
     pub api_key_env: String,
+    /// 当前 provider 内部使用的凭证种类。
+    ///
+    /// 与 Voice Profile 分开存放，因为**付费方式不改变音频身份**：同一段文本用订阅额度
+    /// 或按量积分生成出来的 clip 是同一个 `clip_id`，把它放进 Profile 会让用户每换一次
+    /// 钱包就丢掉全部缓存。
+    pub credential: CredentialKind,
     /// 全局 Voice Profile。
     pub profile: VoiceProfile,
     /// Cached Speech Clip 的总容量预算（bytes）；由非秘密 speech config 调整。
@@ -43,6 +53,7 @@ impl Default for SpeechConfig {
     fn default() -> Self {
         Self {
             api_key_env: DEFAULT_API_KEY_ENV.to_string(),
+            credential: CredentialKind::default(),
             profile: VoiceProfile::default(),
             cache_budget_bytes: crate::speech::cache::DEFAULT_CACHE_BUDGET_BYTES,
         }
@@ -282,6 +293,10 @@ impl SpeechStore {
         fs::create_dir_all(root).map_err(|error| SpeechStoreError::unavailable(root, error))?;
 
         let file = ConfigFile::from(&SpeechConfig {
+            // 走完整的 ConfigFile 转换而不是就地拼装：就地拼装时漏掉一个字段，
+            // 收据会报告用户选中的凭证而磁盘上留着旧的，下次 set 再按旧值比较，
+            // 变量名就再也切不回去了。
+            credential: config.credential,
             api_key_env,
             profile: config.profile.clone(),
             cache_budget_bytes: config.cache_budget_bytes,
@@ -323,10 +338,42 @@ fn is_safe_provider_name(provider: &str) -> bool {
 struct ConfigFile {
     schema_version: u32,
     api_key_env: String,
+    /// 凭证种类；缺失时按按量计费处理，因此首版写下的旧配置文件仍然可读。
+    #[serde(default)]
+    credential: CredentialKindFile,
     voice_profile: ProfileFile,
     /// Cached Speech Clip 总预算；缺失时用默认 1 GiB，因此旧配置文件仍然可读。
     #[serde(default)]
     cache_budget_bytes: Option<u64>,
+}
+
+/// 凭证种子的磁盘表示。只存稳定字符串，密钥值永不落盘。
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CredentialKindFile {
+    /// 按量计费 API Key；首版配置文件没有这个字段时的等价值。
+    #[default]
+    ApiPoints,
+    /// 订阅 Key。
+    Subscription,
+}
+
+impl From<CredentialKind> for CredentialKindFile {
+    fn from(kind: CredentialKind) -> Self {
+        match kind {
+            CredentialKind::ApiPoints => Self::ApiPoints,
+            CredentialKind::Subscription => Self::Subscription,
+        }
+    }
+}
+
+impl From<CredentialKindFile> for CredentialKind {
+    fn from(kind: CredentialKindFile) -> Self {
+        match kind {
+            CredentialKindFile::ApiPoints => CredentialKind::ApiPoints,
+            CredentialKindFile::Subscription => CredentialKind::Subscription,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -394,6 +441,7 @@ impl From<&SpeechConfig> for ConfigFile {
         Self {
             schema_version: SPEECH_CONFIG_SCHEMA_VERSION,
             api_key_env: config.api_key_env.clone(),
+            credential: CredentialKindFile::from(config.credential),
             voice_profile: ProfileFile::from(&config.profile),
             cache_budget_bytes: Some(config.cache_budget_bytes),
         }
@@ -442,6 +490,7 @@ impl ConfigFile {
         }
         Ok(SpeechConfig {
             api_key_env,
+            credential: self.credential.into(),
             profile,
             cache_budget_bytes: budget,
         })
@@ -575,6 +624,7 @@ mod tests {
             ..VoiceProfile::default()
         };
         let config = SpeechConfig {
+            credential: crate::speech::provider::CredentialKind::ApiPoints,
             api_key_env: "CUSTOM_KEY_NAME".to_string(),
             profile: profile.clone(),
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
@@ -824,6 +874,7 @@ mod tests {
             [
                 "api_key_env",
                 "cache_budget_bytes",
+                "credential",
                 "schema_version",
                 "voice_profile"
             ]
@@ -844,6 +895,7 @@ mod tests {
         let profile = VoiceProfile::default();
         store
             .save_config(&SpeechConfig {
+                credential: crate::speech::provider::CredentialKind::ApiPoints,
                 api_key_env: "SENSEAUDIO_API_KEY".to_string(),
                 profile,
                 cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,

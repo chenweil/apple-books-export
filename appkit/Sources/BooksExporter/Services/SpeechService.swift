@@ -27,6 +27,49 @@ actor SpeechCredentialResolver {
         self.keychain = keychain
     }
 
+    /// The key for a channel and wallet other than the configured ones.
+    ///
+    /// Needed when previewing a channel the user is considering: the variable
+    /// is derivable from the pair, so there is no reason to wait for the CLI to
+    /// be pointed at it first. Returns nil when nothing is stored, which leaves
+    /// the decision to the CLI and its `SPEECH_AUTH_FAILED` remediation.
+    func environment(
+        for provider: SpeechProviderOption,
+        credential: SpeechProviderOption.Credential
+    ) async throws -> [String: String]? {
+        let name = credential.environmentName(for: provider)
+        guard let value = try keychain.secret(forKey: name), !value.isEmpty else {
+            return nil
+        }
+        return [name: value]
+    }
+
+    /// Whether a key exists for a channel and wallet that is not the configured
+    /// one. Reports presence only, never a length.
+    func hasStoredSecret(
+        for provider: SpeechProviderOption,
+        credential: SpeechProviderOption.Credential
+    ) async -> Bool {
+        let name = credential.environmentName(for: provider)
+        guard let value = try? keychain.secret(forKey: name) else { return false }
+        return !value.isEmpty
+    }
+
+    /// Stores a key under the exact variable name a channel and wallet use.
+    func store(
+        _ value: String,
+        for provider: SpeechProviderOption,
+        credential: SpeechProviderOption.Credential
+    ) async throws {
+        let name = credential.environmentName(for: provider)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try keychain.removeSecret(forKey: name)
+        } else {
+            try keychain.setSecret(trimmed, forKey: name)
+        }
+    }
+
     /// The name of the environment variable the CLI will read.
     func environmentName() async throws -> String {
         if let cached = cachedEnvironmentName {
@@ -146,6 +189,18 @@ struct SpeechService {
         credentialed: Bool
     ) async throws -> Response {
         let environment = credentialed ? try await environment() : nil
+        return try await receipt(type, arguments: arguments, environment: environment)
+    }
+
+    /// `environment` is passed in rather than resolved here because one command
+    /// has to run with the key of a channel other than the configured one;
+    /// everything else goes through `credentialed`, which reads the configured
+    /// variable and only that one.
+    private func receipt<Response: Decodable>(
+        _ type: Response.Type,
+        arguments: [String],
+        environment: [String: String]?
+    ) async throws -> Response {
         let result = try await client.execute(arguments: arguments, environment: environment)
 
         guard result.terminationStatus == 0 else {
@@ -190,15 +245,69 @@ struct SpeechService {
 
     /// The voice catalog. This is the only speech command besides `generate`
     /// that touches the network, and it is free.
-    func voices(refresh: Bool = false) async throws -> VoiceCatalogResponse {
+    ///
+    /// `provider` looks up a channel the user has not switched to yet. That is
+    /// not a convenience: `profile set` refuses a voice the target channel does
+    /// not offer, so without this there is no way to see what the other
+    /// channel has before committing to it.
+    func voices(
+        refresh: Bool = false,
+        provider: SpeechProviderOption? = nil,
+        credential: SpeechProviderOption.Credential? = nil,
+        environment: [String: String]? = nil
+    ) async throws -> VoiceCatalogResponse {
         var arguments = ["speech", "voices", "--json"]
         if refresh {
             arguments.append("--refresh")
         }
+        if let provider {
+            arguments.append(contentsOf: ["--provider", provider.identifier])
+        }
+        // Browsing another channel must use that channel's key, never the
+        // configured one: sending SENSEAUDIO_API_KEY to a different provider
+        // would fail with a 401 that names the wrong variable. Only a call
+        // without an override falls back to the configured credential.
+        let resolved: [String: String]?
+        if provider == nil {
+            resolved = try await self.environment()
+        } else {
+            resolved = environment
+        }
         return try await receipt(
             VoiceCatalogResponse.self,
             arguments: arguments,
-            credentialed: true
+            environment: resolved
+        )
+    }
+
+    /// Commits a channel, credential and voice selection.
+    ///
+    /// The voice is mandatory because the CLI will not accept a profile whose
+    /// voice the chosen channel has never heard of. Passing the key variable
+    /// explicitly keeps the config honest: the app looked that name up from
+    /// its own provider table, and letting the CLI re-derive it would hide a
+    /// disagreement between the two.
+    func setProfile(
+        provider: SpeechProviderOption,
+        credential: SpeechProviderOption.Credential,
+        voiceID: String,
+        apiKeyEnv: String? = nil
+    ) async throws -> SpeechProfileResponse {
+        var arguments = [
+            "speech", "profile", "set", "--json",
+            "--provider", provider.identifier,
+            "--voice-id", voiceID,
+        ]
+        if provider.supportsCredentialSelection {
+            arguments.append(contentsOf: ["--credential", credential.rawValue])
+        }
+        if let apiKeyEnv {
+            arguments.append(contentsOf: ["--api-key-env", apiKeyEnv])
+        }
+        return try await receipt(
+            SpeechProfileResponse.self,
+            arguments: arguments,
+            credentialed: false
         )
     }
 

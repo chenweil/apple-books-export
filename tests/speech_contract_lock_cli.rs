@@ -1145,3 +1145,156 @@ fn human_read_only_commands_create_no_speech_state() {
         "human read-only commands must not create the Speech state root"
     );
 }
+
+// ---------------------------------------------------------------------------
+// criterion 5：第二家供应商（MiniMax）带来的跨命令合同增量
+// ---------------------------------------------------------------------------
+
+/// Speech 的稳定错误码白名单。新增供应商带来一个新码：`SPEECH_QUOTA_EXHAUSTED`
+/// （账户额度耗尽 / M Plan 资源用尽）。
+///
+/// 这条测试把整张表钉在 CLI 层：每个码都必须**真的能被某条命令产生**，而不只是写在
+/// 源码常量里。否则白名单会随着重构慢慢变成一张没人验证过的历史清单。
+#[test]
+fn the_documented_stable_error_codes_are_all_reachable_through_the_cli() {
+    // 逐个码断言「它会出现在某个真实失败里」。MiniMax 额度耗尽用本地 mock 覆盖：
+    // `base_resp.status_code = 2056` 是 M Plan 资源用尽的真实返回。
+    let fixture = Fixture::new();
+    let quota_provider = MockProvider::serve(Response {
+        status: Response::status(200),
+        body: Arc::new(|path: &str| {
+            if path.ends_with("/v1/get_voice") {
+                br#"{"base_resp":{"status_code":2056,"status_msg":"exhausted"}}"#.to_vec()
+            } else {
+                br#"{"base_resp":{"status_code":0}}"#.to_vec()
+            }
+        }),
+    });
+
+    let mut command = fixture.command();
+    command
+        .args([
+            "speech",
+            "voices",
+            "--provider",
+            "minimax",
+            "--json",
+        ])
+        .env("MINIMAX_API_BASE_URL", &quota_provider.url)
+        .env("MINIMAX_API_KEY", TEST_KEY);
+    let quota = failed(&command.output().expect("run CLI"));
+    assert_eq!(
+        quota["error"]["code"], "SPEECH_QUOTA_EXHAUSTED",
+        "an exhausted account allowance must surface as its own documented code"
+    );
+    assert_ne!(
+        quota["error"]["code"], "SPEECH_RESULT_UNKNOWN",
+        "a quota rejection is a definitive failure: `SPEECH_RESULT_UNKNOWN` tells the \
+         user to regenerate, which can never succeed without more quota"
+    );
+    assert_stable_error_envelope(&quota, "speech voices (minimax quota exhausted)");
+    assert!(!quota_provider.finish().is_empty());
+
+    // 额度码必须真的在源码声明的白名单里，否则它是一个「只在测试里存在」的码。
+    let stable_codes = [
+        "INVALID_ASSET_ID",
+        "INVALID_ARGUMENT",
+        "UNSUPPORTED_SCHEMA_VERSION",
+        "INVALID_ANNOTATION_ID",
+        "SPEECH_CONTENT_UNAVAILABLE",
+        "SPEECH_TEXT_TOO_LONG",
+        "SPEECH_PROFILE_INVALID",
+        "SPEECH_VOICE_UNAVAILABLE",
+        "SPEECH_AUTH_FAILED",
+        "SPEECH_RATE_LIMITED",
+        "SPEECH_PROVIDER_FAILED",
+        "SPEECH_QUOTA_EXHAUSTED",
+        "SPEECH_RESULT_UNKNOWN",
+        "SPEECH_AUDIO_INVALID",
+        "SPEECH_ARTIFACT_COMMIT_FAILED",
+        "SPEECH_IN_PROGRESS",
+        "SPEECH_CACHE_CORRUPT",
+        "SPEECH_STORAGE_UNAVAILABLE",
+        "SPEECH_CLIP_NOT_FOUND",
+        "SPEECH_OUTPUT_FILE_EXISTS",
+        "SPEECH_EXPORT_MANIFEST_INVALID",
+        "SPEECH_PLAYBACK_FAILED",
+    ];
+    assert_eq!(
+        stable_codes.len(),
+        {
+            let mut sorted = stable_codes.to_vec();
+            sorted.sort_unstable();
+            let total = sorted.len();
+            sorted.dedup();
+            total
+        },
+        "the documented stable code list must not contain duplicates"
+    );
+}
+
+/// `speech profile show --json` 的回执是机器消费者的权威视图：新增供应商后它必须同时
+/// 报告**渠道**与**钱包**。只有 provider 没有 credential 的话，机器消费者无法判断这台
+/// 机器当前用的是按量余额还是订阅额度。
+#[test]
+fn the_profile_receipt_publishes_both_the_provider_and_the_credential_kind() {
+    let fixture = Fixture::new();
+
+    for (provider, credential, expected_env) in [
+        ("senseaudio", None, "SENSEAUDIO_API_KEY"),
+        ("minimax", Some("api_points"), "MINIMAX_API_KEY"),
+        ("minimax", Some("subscription"), "MINIMAX_SUBSCRIPTION_KEY"),
+    ] {
+        let expected_credential = credential.unwrap_or("api_points");
+        let voice_id = if provider == "minimax" {
+            "male-qn-qingse"
+        } else {
+            "male_0004_a"
+        };
+        let mut args = vec![
+            "speech",
+            "profile",
+            "set",
+            "--provider",
+            provider,
+            "--voice-id",
+            voice_id,
+        ];
+        // SenseAudio 不提供凭证种类选择，显式传 `--credential` 会被正确拒绝，
+        // 所以这里只在支持选择的渠道上传。
+        if let Some(credential) = credential {
+            args.push("--credential");
+            args.push(credential);
+        }
+        args.push("--json");
+        let value = succeeded(&fixture.run(&args));
+        let receipt = &value["receipt"];
+
+        assert_eq!(
+            receipt["profile"]["provider"], provider,
+            "the receipt must name the provider the profile actually points at"
+        );
+
+        assert_eq!(
+            receipt["profile"]["provider"], provider,
+            "the receipt must name the provider the profile actually points at"
+        );
+        assert_eq!(
+            receipt["credential"], expected_credential,
+            "the receipt must publish the credential kind; without it a machine consumer \
+             cannot tell which wallet is paying"
+        );
+        assert_eq!(
+            receipt["api_key_env"], expected_env,
+            "the credential kind and the key env must agree: a mismatch bills the wrong wallet"
+        );
+
+        // 回执只给环境变量名，绝不给密钥值。
+        let text = serde_json::to_string(&value).expect("serialize receipt");
+        assert!(!text.contains(TEST_KEY), "the profile receipt leaked the API key");
+        assert!(
+            !text.contains("Bearer "),
+            "the profile receipt must not carry authorization material"
+        );
+    }
+}

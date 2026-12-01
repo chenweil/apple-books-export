@@ -607,10 +607,13 @@ fn stored_config_is_an_allowlisted_non_secret_document() {
         [
             "api_key_env",
             "cache_budget_bytes",
+            "credential",
             "schema_version",
             "voice_profile"
         ]
     );
+    // 凭证只存稳定字符串，永不落盘密钥值。
+    assert_eq!(config["credential"], serde_json::json!("api_points"));
 
     let mut profile_keys: Vec<&str> = config["voice_profile"]
         .as_object()

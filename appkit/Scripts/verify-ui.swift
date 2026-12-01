@@ -154,24 +154,48 @@ enum VerifyLayout {
               keyField is NSSecureTextField,
               "\(type(of: keyField))")
 
-        guard let channel = view(named: "settings.speech-channel", in: controller.view) as? NSTextField else {
-            check("设置页显示支持渠道", false, "找不到 settings.speech-channel")
+        guard let providerPopup = view(named: "settings.speech-provider", in: controller.view) as? NSPopUpButton else {
+            check("设置页可以选择语音渠道", false, "找不到 settings.speech-provider")
             return
         }
-        // ADR 0007 keeps the provider a read-only statement: SenseAudio is the
-        // first, not a choice among verified channels. A pop-up here would
-        // imply options the app has never exercised.
-        check("支持渠道是只读声明而非可选列表",
-              !controller.view.subviews.contains(where: { subview in
-                  guard let popup = subview as? NSPopUpButton else { return false }
-                  return popup.identifier?.rawValue == "settings.speech-channel"
-              }),
-              channel.stringValue)
+        let providerTitles = (providerPopup.menu?.items ?? []).map(\.title)
+        check("渠道列表同时提供 SenseAudio 与 MiniMax",
+              providerTitles.contains("SenseAudio") && providerTitles.contains("MiniMax"),
+              providerTitles.joined(separator: "、"))
 
-        check("支持渠道只声明已测试的那个",
-              channel.stringValue.contains("SenseAudio")
-                  && !channel.stringValue.contains("、"),
-              channel.stringValue)
+        guard let credentialPopup = view(named: "settings.speech-credential", in: controller.view) as? NSPopUpButton else {
+            check("设置页可以选择计费方式", false, "找不到 settings.speech-credential")
+            return
+        }
+        // The credential choice only exists on MiniMax, so the probe has to
+        // switch there first -- exactly what a user does. SenseAudio showing a
+        // single non-choosable entry is correct, not a missing feature.
+        let senseAudioOnly = (credentialPopup.menu?.items ?? []).count == 1
+        check("SenseAudio 不提供计费方式选择", senseAudioOnly,
+              (credentialPopup.menu?.items ?? []).map(\.title).joined(separator: "、"))
+
+        if let miniMaxIndex = (providerPopup.menu?.items ?? []).firstIndex(where: {
+            $0.representedObject as? String == SpeechProviderOption.miniMax.rawValue
+        }) {
+            providerPopup.selectItem(at: miniMaxIndex)
+            if let action = providerPopup.action, let target = providerPopup.target {
+                providerPopup.sendAction(action, to: target)
+            }
+        }
+        let miniMaxCredentials = (credentialPopup.menu?.items ?? []).map(\.title)
+        check("MiniMax 下同时提供按量与订阅两种计费方式",
+              miniMaxCredentials.count == 2,
+              miniMaxCredentials.joined(separator: "、"))
+
+        // Switching is two-step on purpose: the pop-up browses, the button
+        // commits. A picker that wrote the profile on every change would leave
+        // the app pointed at a channel the user was only considering.
+        guard view(named: "settings.speech-voice", in: controller.view) != nil,
+              view(named: "settings.speech-apply", in: controller.view) != nil else {
+            check("切换渠道需要选音色并显式应用", false, "找不到 settings.speech-voice / settings.speech-apply")
+            return
+        }
+        check("音色选择与应用按钮存在", true, "settings.speech-voice / settings.speech-apply")
 
         guard view(named: "settings.speech-verify", in: controller.view) != nil else {
             check("设置页有凭据验证按钮", false, "找不到 settings.speech-verify")

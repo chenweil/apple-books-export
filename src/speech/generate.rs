@@ -39,10 +39,10 @@ use crate::speech::profile::{
 use crate::speech::rehydrate::{
     find_verified_exported_clip, ExportedBookIdentity, ExportedClipQuery,
 };
-use crate::speech::senseaudio::{
-    load_or_refresh_voice_catalog, SenseAudioError, SynthesisRequest, SynthesisResponse,
-    VoiceCatalogError,
+use crate::speech::provider::{
+    load_or_refresh_voice_catalog, ProviderError, SynthesisResponse, VoiceCatalogError,
 };
+use crate::speech::senseaudio::SynthesisRequest;
 use crate::speech::store::{SpeechStore, SpeechStoreError};
 use crate::speech::text::{sha256_hex, BillingEstimate, BILLING_ESTIMATOR_VERSION};
 use crate::speech::SpeechWarning;
@@ -112,6 +112,9 @@ impl GenerationOverrides {
             volume: self.volume.clone(),
             pitch: self.pitch.clone(),
             api_key_env: None,
+            // 单次 generate 不允许换凭证：换钱包必须是一次显式的 profile 设置，
+            // 否则缓存身份、账单归属和用户预期会对不上。
+            credential: None,
         }
     }
 }
@@ -537,9 +540,9 @@ pub async fn generate_clip<CatalogFetch, CatalogFuture, Synthesize, SynthesizeFu
 where
     CatalogFetch: FnOnce() -> CatalogFuture,
     CatalogFuture:
-        Future<Output = Result<Vec<crate::speech::catalog::CatalogVoice>, SenseAudioError>>,
+        Future<Output = Result<Vec<crate::speech::catalog::CatalogVoice>, ProviderError>>,
     Synthesize: FnOnce(SpeechSynthesisRequest) -> SynthesizeFuture,
-    SynthesizeFuture: Future<Output = Result<SynthesisResponse, SenseAudioError>>,
+    SynthesizeFuture: Future<Output = Result<SynthesisResponse, ProviderError>>,
 {
     let GenerationInput {
         store,
@@ -741,8 +744,11 @@ where
     }
     // 7a. budget 预检放在 Voice Catalog 之前：存储不足时连目录请求都不该发出。
     ensure_cache_room(&cache, &id, now)?;
+    // 目录必须按 Profile 里的 provider 取：写死第一家会让第二家永远拿到别的渠道的
+    // 目录，随后 verify_voice 以「目录属于另一个 provider」为由拒绝生成——
+    // 用户会看到 SPEECH_VOICE_UNAVAILABLE，而真实原因是他换了渠道。
     let catalog_outcome =
-        load_or_refresh_voice_catalog(&store, SENSEAUDIO_PROVIDER, now, false, catalog_fetch)
+        load_or_refresh_voice_catalog(&store, &profile.provider, now, false, catalog_fetch)
             .await
             .map_err(GenerationError::VoiceCatalog)?;
     let availability = CatalogAvailability::Available(catalog_outcome.catalog);
@@ -927,6 +933,11 @@ where
 
 /// 把 provider-neutral 请求映射成 SenseAudio 适配器请求。
 pub fn to_adapter_request(request: &SpeechSynthesisRequest) -> SynthesisRequest {
+    SynthesisRequest::from(request)
+}
+
+impl From<&SpeechSynthesisRequest> for SynthesisRequest {
+    fn from(request: &SpeechSynthesisRequest) -> Self {
     SynthesisRequest {
         model: request.model.clone(),
         text: request.text.clone(),
@@ -938,6 +949,7 @@ pub fn to_adapter_request(request: &SpeechSynthesisRequest) -> SynthesisRequest 
         sample_rate: request.sample_rate,
         bitrate: request.bitrate,
         channel: request.channel,
+    }
     }
 }
 
@@ -1165,15 +1177,15 @@ impl DeclaredAudio {
 
 /// provider 成功但音频不可用记 `provider_succeeded_artifact_missing`，同样阻塞普通重放。
 fn map_provider_error(
-    error: &SenseAudioError,
+    error: &ProviderError,
     attempt_id: &str,
 ) -> (GenerationError, AttemptStatus) {
     match error {
-        SenseAudioError::MissingApiKey | SenseAudioError::AuthenticationFailed => (
+        ProviderError::MissingApiKey | ProviderError::AuthenticationFailed => (
             GenerationError::MissingApiKey,
             AttemptStatus::ProviderFailed,
         ),
-        SenseAudioError::RateLimited => (
+        ProviderError::RateLimited => (
             GenerationError::ProviderFailed {
                 code: "SPEECH_RATE_LIMITED",
                 trace_id: None,
@@ -1182,7 +1194,17 @@ fn map_provider_error(
             },
             AttemptStatus::ProviderFailed,
         ),
-        SenseAudioError::ProviderFailed | SenseAudioError::InvalidResponse => (
+        // 额度耗尽是明确拒绝：请求已被供应商业务逻辑挡下，合成没有开始，重放不会重复计费。
+        ProviderError::QuotaExhausted => (
+            GenerationError::ProviderFailed {
+                code: "SPEECH_QUOTA_EXHAUSTED",
+                trace_id: None,
+                provider_code: None,
+                attempt_id: attempt_id.to_string(),
+            },
+            AttemptStatus::ProviderFailed,
+        ),
+        ProviderError::ProviderFailed | ProviderError::InvalidResponse => (
             GenerationError::ProviderFailed {
                 code: "SPEECH_PROVIDER_FAILED",
                 trace_id: None,
@@ -1191,7 +1213,7 @@ fn map_provider_error(
             },
             AttemptStatus::ProviderFailed,
         ),
-        SenseAudioError::Transport => (
+        ProviderError::Transport => (
             GenerationError::Unknown {
                 trace_id: None,
                 provider_code: None,
@@ -1200,7 +1222,7 @@ fn map_provider_error(
             },
             AttemptStatus::Unknown,
         ),
-        SenseAudioError::InvalidAudio => (
+        ProviderError::InvalidAudio => (
             GenerationError::AudioInvalid {
                 attempt_id: attempt_id.to_string(),
                 trace_id: None,
@@ -1572,12 +1594,12 @@ mod tests {
 
     /// 记录 provider 连接数的假 adapter。
     fn fake(
-        result: Result<SynthesisResponse, SenseAudioError>,
+        result: Result<SynthesisResponse, ProviderError>,
     ) -> (
-        impl FnOnce() -> std::future::Ready<Result<Vec<CatalogVoice>, SenseAudioError>>,
+        impl FnOnce() -> std::future::Ready<Result<Vec<CatalogVoice>, ProviderError>>,
         impl FnOnce(
             SpeechSynthesisRequest,
-        ) -> std::future::Ready<Result<SynthesisResponse, SenseAudioError>>,
+        ) -> std::future::Ready<Result<SynthesisResponse, ProviderError>>,
         Counters,
     ) {
         let catalog = Arc::new(AtomicUsize::new(0));
@@ -1838,7 +1860,7 @@ mod tests {
     async fn an_explicit_provider_failure_never_masquerades_as_an_unknown_result() {
         let home = tempfile::tempdir().expect("home");
         let store = SpeechStore::from_home(home.path());
-        let (catalog_fetch, synthesize, counters) = fake(Err(SenseAudioError::ProviderFailed));
+        let (catalog_fetch, synthesize, counters) = fake(Err(ProviderError::ProviderFailed));
 
         let error = generate_clip(
             input(store.clone(), SpeechContentKind::Highlight),
@@ -1885,7 +1907,7 @@ mod tests {
     async fn a_queued_waiter_receives_the_first_provider_failure_without_a_second_call() {
         let home = tempfile::tempdir().expect("home");
         let store = SpeechStore::from_home(home.path());
-        let (catalog_fetch, synthesize, counters) = fake(Err(SenseAudioError::ProviderFailed));
+        let (catalog_fetch, synthesize, counters) = fake(Err(ProviderError::ProviderFailed));
 
         let first = generate_clip(
             input(store.clone(), SpeechContentKind::Highlight),
@@ -2066,7 +2088,7 @@ mod tests {
     async fn a_rate_limited_failure_is_explicit_and_does_not_gate() {
         let home = tempfile::tempdir().expect("home");
         let store = SpeechStore::from_home(home.path());
-        let (catalog_fetch, synthesize, _) = fake(Err(SenseAudioError::RateLimited));
+        let (catalog_fetch, synthesize, _) = fake(Err(ProviderError::RateLimited));
 
         let error = generate_clip(
             input(store.clone(), SpeechContentKind::Highlight),
@@ -2106,7 +2128,7 @@ mod tests {
     async fn an_uncertain_outcome_records_an_unknown_gate_and_blocks_retry() {
         let home = tempfile::tempdir().expect("home");
         let store = SpeechStore::from_home(home.path());
-        let (catalog_fetch, synthesize, counters) = fake(Err(SenseAudioError::Transport));
+        let (catalog_fetch, synthesize, counters) = fake(Err(ProviderError::Transport));
 
         let error = generate_clip(
             input(store.clone(), SpeechContentKind::Highlight),
@@ -2404,7 +2426,7 @@ mod tests {
     async fn rate_limited_is_a_stable_error_without_retry() {
         let home = tempfile::tempdir().expect("home");
         let store = SpeechStore::from_home(home.path());
-        let (catalog_fetch, synthesize, counters) = fake(Err(SenseAudioError::RateLimited));
+        let (catalog_fetch, synthesize, counters) = fake(Err(ProviderError::RateLimited));
 
         let error = generate_clip(
             input(store.clone(), SpeechContentKind::Highlight),
@@ -2650,7 +2672,7 @@ mod tests {
         // 失败的 regenerate：请求可能已到达 provider，因此结果不确定。
         let mut regenerate = input(store.clone(), SpeechContentKind::Highlight);
         regenerate.request.regenerate = true;
-        let (catalog_fetch, synthesize, counters) = fake(Err(SenseAudioError::Transport));
+        let (catalog_fetch, synthesize, counters) = fake(Err(ProviderError::Transport));
         let error = generate_clip(
             regenerate,
             Some("test-key".to_string()),
@@ -2773,7 +2795,7 @@ mod tests {
     async fn clearing_the_cache_lifts_the_gate_while_history_clear_keeps_it() {
         let home = tempfile::tempdir().expect("home");
         let store = SpeechStore::from_home(home.path());
-        let (catalog_fetch, synthesize, _) = fake(Err(SenseAudioError::Transport));
+        let (catalog_fetch, synthesize, _) = fake(Err(ProviderError::Transport));
         let error = generate_clip(
             input(store.clone(), SpeechContentKind::Highlight),
             Some("test-key".to_string()),

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""Minimal in-process SenseAudio contract mock.
+"""Minimal in-process Speech Provider contract mock.
 
 The mock deliberately records only request shapes, safe numeric metadata, and
 hashes. It never writes request text, authorization values, or response audio
 hex to disk.
+
+`--provider` selects which provider contract the mock enforces. The default
+(`senseaudio`) keeps the historical behaviour byte-for-byte so the existing
+SenseAudio contract script never needs to change; `minimax` enforces the
+MiniMax model name, its real voice IDs and the identical top-level request key
+set (MiniMax rejects `emotion`/`style` in the synchronous `t2a_v2` contract we
+use, so a request that grows one of them must be rejected here).
 """
 
 from __future__ import annotations
@@ -27,11 +34,73 @@ VOICE_IDS = {
 RAW_BREAK_CONTROL = re.compile(r"<break(?:\s|>)", re.IGNORECASE)
 
 
+class ProviderContract:
+    """One provider's request contract: the model and the voice IDs it accepts."""
+
+    def __init__(self, name: str, model: str, voices: dict[str, dict[str, Any]]) -> None:
+        self.name = name
+        self.model = model
+        self.voices = voices
+
+    def voice_ids(self) -> list[str]:
+        return sorted(self.voices)
+
+    def system_voice_entries(self) -> list[dict[str, Any]]:
+        return [dict(entry, voice_id=voice_id) for voice_id, entry in sorted(self.voices.items())]
+
+
+# SenseAudio 的音色：只有 `voice_id`，其余字段供应商不返回。
+SENSEAUDIO_CONTRACT = ProviderContract(
+    name="senseaudio",
+    model="sensenova-tts-2.0",
+    voices={voice_id: {} for voice_id in VOICE_IDS},
+)
+
+# MiniMax 的音色用官方命名空间（`male-qn-qingse` 或
+# `Chinese (Mandarin)_Lyrical_Voice` 这类含空格的展示 ID），并且目录带展示名。
+MINIMAX_CONTRACT = ProviderContract(
+    name="minimax",
+    model="speech-2.8-hd",
+    voices={
+        "male-qn-qingse": {"voice_name": "青涩青年男声", "description": ["男声", "中文"]},
+        "female-shaonv": {"voice_name": "少女音", "description": ["女声", "中文"]},
+        "Chinese (Mandarin)_Lyrical_Voice": {
+            "voice_name": "Chinese (Mandarin) Lyrical Voice",
+            "description": ["中文", "抒情"],
+        },
+    },
+)
+
+PROVIDER_CONTRACTS = {
+    SENSEAUDIO_CONTRACT.name: SENSEAUDIO_CONTRACT,
+    MINIMAX_CONTRACT.name: MINIMAX_CONTRACT,
+}
+
+# 合成请求的顶层键集合：两家供应商共用同一份契约。
+TTS_REQUEST_KEYS = ["audio_setting", "model", "stream", "text", "voice_setting"]
+# 首版固定音频规格，两家供应商一致。
+AUDIO_SETTING = {"bitrate": 128000, "channel": 2, "format": "mp3", "sample_rate": 32000}
+
+
 class MockState:
-    def __init__(self, audio_path: Path, expected_key: str, summary_path: Path) -> None:
+    def __init__(
+        self,
+        audio_path: Path,
+        expected_key: str,
+        summary_path: Path,
+        contract: ProviderContract,
+        tts_base_resp_status_code: int,
+        catalog_base_resp_status_code: int = 0,
+    ) -> None:
         self.audio_bytes = audio_path.read_bytes()
         self.expected_key = expected_key
         self.summary_path = summary_path
+        self.contract = contract
+        # MiniMax 把鉴权/限流/额度耗尽都放在 HTTP 200 的 `base_resp` 里，不显式注入
+        # 就无法覆盖这些映射。两个 endpoint 分开注入，是为了让「额度耗尽」既可以落在
+        # 计费的合成请求上，也可以落在更早的免费目录请求上——两条路径的错误码不同。
+        self.tts_base_resp_status_code = tts_base_resp_status_code
+        self.catalog_base_resp_status_code = catalog_base_resp_status_code
         self.voice_requests: list[dict[str, Any]] = []
         self.tts_requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
@@ -100,12 +169,20 @@ class SenseAudioMockHandler(BaseHTTPRequestHandler):
                 }
             elif payload == {"voice_type": "all"}:
                 status = 200
-                response = {
-                    "system_voice": [{"voice_id": voice_id} for voice_id in sorted(VOICE_IDS)],
-                    "voice_cloning": [],
-                    "voice_generation": [],
-                    "base_resp": {"status_code": 0, "status_msg": "success"},
-                }
+                if self.state.catalog_base_resp_status_code != 0:
+                    response = {
+                        "base_resp": {
+                            "status_code": self.state.catalog_base_resp_status_code,
+                            "status_msg": "mock injected business failure",
+                        }
+                    }
+                else:
+                    response = {
+                        "system_voice": self.state.contract.system_voice_entries(),
+                        "voice_cloning": [],
+                        "voice_generation": [],
+                        "base_resp": {"status_code": 0, "status_msg": "success"},
+                    }
             elif payload == {}:
                 status = 400
                 response = {
@@ -141,9 +218,11 @@ class SenseAudioMockHandler(BaseHTTPRequestHandler):
             voice_values = voice_setting if isinstance(voice_setting, dict) else {}
             audio_values = audio_setting if isinstance(audio_setting, dict) else {}
             record = {
+                "provider": self.state.contract.name,
                 "request_keys": sorted(payload.keys()),
                 "authorization_valid": authorized,
                 "stream": payload.get("stream"),
+                "model": payload.get("model"),
                 "voice_id": voice_values.get("voice_id"),
                 "speed": voice_values.get("speed"),
                 "volume": voice_values.get("vol"),
@@ -169,17 +248,29 @@ class SenseAudioMockHandler(BaseHTTPRequestHandler):
                 )
                 return
             if (
-                sorted(payload.keys())
-                != ["audio_setting", "model", "stream", "text", "voice_setting"]
-                or payload.get("model") != "sensenova-tts-2.0"
+                sorted(payload.keys()) != TTS_REQUEST_KEYS
+                or payload.get("model") != self.state.contract.model
                 or payload.get("stream") is not False
-                or voice_values.get("voice_id") not in VOICE_IDS
-                or audio_values
-                != {"bitrate": 128000, "channel": 2, "format": "mp3", "sample_rate": 32000}
+                or voice_values.get("voice_id") not in self.state.contract.voices
+                or audio_values != AUDIO_SETTING
             ):
                 self._send_json(
                     400,
                     {"code": "invalid_request", "message": "mock request contract"},
+                )
+                return
+
+            # 额度耗尽等业务失败发生在 HTTP 200 上：两家供应商都把状态放在 base_resp，
+            # 响应里没有 data.audio。
+            if self.state.tts_base_resp_status_code != 0:
+                self._send_json(
+                    200,
+                    {
+                        "base_resp": {
+                            "status_code": self.state.tts_base_resp_status_code,
+                            "status_msg": "mock injected business failure",
+                        }
+                    },
                 )
                 return
 
@@ -213,6 +304,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--summary-file", type=Path, required=True)
     parser.add_argument("--audio-file", type=Path, required=True)
     parser.add_argument("--expected-key", required=True)
+    # 缺省保持 SenseAudio 契约，senseaudio_contract.sh 无需改动。
+    parser.add_argument(
+        "--provider",
+        choices=sorted(PROVIDER_CONTRACTS),
+        default=SENSEAUDIO_CONTRACT.name,
+    )
+    parser.add_argument(
+        "--tts-base-resp-status-code",
+        type=int,
+        default=0,
+        help="合成 endpoint 的 base_resp.status_code；非 0 时返回业务失败（无音频）",
+    )
+    parser.add_argument(
+        "--catalog-base-resp-status-code",
+        type=int,
+        default=0,
+        help="音色目录 endpoint 的 base_resp.status_code；非 0 时返回业务失败（无目录）",
+    )
     return parser.parse_args()
 
 
@@ -220,7 +329,14 @@ def main() -> int:
     args = parse_args()
     args.port_file.parent.mkdir(parents=True, exist_ok=True)
     args.summary_file.parent.mkdir(parents=True, exist_ok=True)
-    state = MockState(args.audio_file, args.expected_key, args.summary_file)
+    state = MockState(
+        args.audio_file,
+        args.expected_key,
+        args.summary_file,
+        PROVIDER_CONTRACTS[args.provider],
+        args.tts_base_resp_status_code,
+        args.catalog_base_resp_status_code,
+    )
     state.write_summary()
 
     class Server(ThreadingHTTPServer):

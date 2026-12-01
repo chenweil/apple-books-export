@@ -818,3 +818,190 @@ fn read_only_machine_commands_make_no_network_requests() {
         "list, annotations and export must not open any outbound connection"
     );
 }
+
+// ─────────────────────────────────────────────────────────────
+// config 子命令：不该丢字段，也不该在没参数时写盘
+//
+// 回归的是两个独立缺陷：
+//   1. save_config 用 to_string_pretty 序列化整个结构体，结构体没声明的键会在
+//      写盘时静默消失。实测丢掉过 epub_mappings / context_chars /
+//      filename_max_length / card_gen.image_api / max_highlight_len /
+//      max_explanation_len 六项。
+//   2. 四个参数全是可选的，所以「一个参数都不带给」的调用此前也会回写；
+//      它读起来像只读命令。
+// 3. --provider 此前被解析后丢弃（分发处写的是 `provider: _`）。
+//
+// 注意：CLI 的 --config 默认是相对路径，不读 HOME，所以本测试必须显式传
+// --config 并把配置放在 fixture 自己的 home 下；否则会污染仓库的真配置。
+// ─────────────────────────────────────────────────────────────
+
+const CONFIG_WITH_UNKNOWN_KEYS: &str = r#"{
+  "llm": {
+    "provider": "openai_compatible",
+    "base_url": "https://api.minimax.cn/v1",
+    "api_key": "sk-secret-placeholder",
+    "model": "MiniMax-M3",
+    "batch_size": 5,
+    "max_retries": 3,
+    "retry_delays": [1000, 3000],
+    "llm_only_unknown_key": "keep-me"
+  },
+  "api_configs": [
+    { "name": "默认", "base_url": "https://x/v1", "api_key": "", "model": "m", "api_only_unknown_key": 7 }
+  ],
+  "card_gen": {
+    "enrich_prompt": "p",
+    "enrich_api": "",
+    "image_api": "",
+    "max_highlight_len": 500,
+    "max_explanation_len": 1000
+  },
+  "epub_mappings": { "foo": "bar" },
+  "output_format": "obsidian",
+  "card_style": "dark",
+  "card_output": "~/cards/",
+  "context_chars": 200,
+  "filename_max_length": 20
+}"#;
+
+/// 在 fixture 的 home 下放一份配置，路径对 CLI 显式可见。
+fn stage_config(home: &Path) -> PathBuf {
+    let path = home.join("knowledge_config.json");
+    std::fs::write(&path, CONFIG_WITH_UNKNOWN_KEYS).expect("write config");
+    path
+}
+
+fn read_value(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read config")).expect("config json")
+}
+
+/// 每条写盘路径都得保住未知键。
+#[test]
+fn config_subcommand_preserves_unknown_keys_on_every_write_path() {
+    for (flag, value, expected_json_pointer) in [
+        ("--base-url", "https://changed/v1", "/llm/base_url"),
+        ("--model", "other-model", "/llm/model"),
+        ("--api-key", "sk-new", "/llm/api_key"),
+        ("--provider", "azure_compatible", "/llm/provider"),
+    ] {
+        let fixture = Fixture::new();
+        let path = stage_config(fixture.home());
+
+        let output = fixture.run(&["--config", path.to_str().unwrap(), "config", flag, value]);
+        assert!(
+            output.status.success(),
+            "{flag} {value} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let after = read_value(&path);
+
+        // 顶层未知键
+        for key in ["epub_mappings", "context_chars", "filename_max_length"] {
+            assert!(
+                after.get(key).is_some(),
+                "{flag} dropped top-level key {key}"
+            );
+        }
+        assert_eq!(after["epub_mappings"]["foo"], Value::from("bar"));
+        assert_eq!(after["context_chars"], Value::from(200));
+
+        // card_gen 的未知键
+        for key in ["image_api", "max_highlight_len", "max_explanation_len"] {
+            assert!(
+                after["card_gen"].get(key).is_some(),
+                "{flag} dropped card_gen.{key}"
+            );
+        }
+
+        // 嵌套层的未知键
+        assert_eq!(after["llm"]["llm_only_unknown_key"], Value::from("keep-me"));
+        assert_eq!(
+            after["api_configs"][0]["api_only_unknown_key"],
+            Value::from(7)
+        );
+
+        // 真正要改的字段确实改了
+        let mut p: &Value = &after;
+        for seg in expected_json_pointer.trim_start_matches('/').split('/') {
+            p = &p[seg];
+        }
+        assert_eq!(p, &Value::from(value), "{flag} did not apply the change");
+    }
+}
+
+/// --provider 此前被解析出来就丢掉了（分发处写的是 `provider: _`），传了等于没传。
+#[test]
+fn config_provider_flag_actually_takes_effect() {
+    let fixture = Fixture::new();
+    let path = stage_config(fixture.home());
+
+    let output = fixture.run(&[
+        "--config",
+        path.to_str().unwrap(),
+        "config",
+        "--provider",
+        "azure_compatible",
+    ]);
+    assert!(output.status.success());
+
+    assert_eq!(
+        read_value(&path)["llm"]["provider"],
+        Value::from("azure_compatible")
+    );
+}
+
+/// 没有参数时是「看配置」，不是「改配置」：文件必须一个字节都不动。
+#[test]
+fn config_subcommand_without_flags_does_not_touch_the_file() {
+    let fixture = Fixture::new();
+    let path = stage_config(fixture.home());
+    let before = std::fs::read(&path).expect("read before");
+    let before_mtime = std::fs::metadata(&path).expect("stat before").modified();
+
+    let output = fixture.run(&["--config", path.to_str().unwrap(), "config"]);
+    assert!(output.status.success());
+
+    let after = std::fs::read(&path).expect("read after");
+    assert_eq!(before, after, "flagless `config` must not rewrite the file");
+    assert_eq!(
+        before_mtime.ok(),
+        std::fs::metadata(&path)
+            .expect("stat after")
+            .modified()
+            .ok(),
+        "flagless `config` must not touch the file's mtime"
+    );
+
+    // 它仍要打印当前配置
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("MiniMax-M3"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Provider: openai_compatible"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("未提供任何选项"), "stdout: {stdout}");
+
+    // 密钥不能落到输出里
+    assert!(
+        !stdout.contains("sk-secret-placeholder"),
+        "the API key must never be echoed: {stdout}"
+    );
+}
+
+/// 文件不存在时「看配置」也允许（load_config 回退默认），且不带参数不创建文件。
+#[test]
+fn flagless_config_on_a_missing_file_creates_nothing() {
+    let fixture = Fixture::new();
+    // 不调用 stage_config；让 --config 指向一个还没创建的路径
+    let ghost = fixture.home().join("config/knowledge_config.json");
+    assert!(!ghost.exists());
+
+    let output = fixture.run(&["--config", ghost.to_str().unwrap(), "config"]);
+    assert!(output.status.success());
+
+    assert!(
+        !ghost.exists(),
+        "a read-only `config` invocation must not create a configuration file"
+    );
+}

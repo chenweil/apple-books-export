@@ -11,6 +11,8 @@ pub mod clip;
 pub mod export;
 pub mod generate;
 pub mod machine;
+pub mod minimax;
+pub mod provider;
 pub mod play;
 pub mod profile;
 pub mod rehydrate;
@@ -59,19 +61,27 @@ pub use play::{
     play_clip, AfplayPlayer, AudioPlayer, NeverPlayer, PlayError, PlayMode, PlayOutcome,
     PlayRequest, PlaybackSource,
 };
+pub use minimax::{
+    classify_base_resp as classify_minimax_base_resp, MinimaxClient, MinimaxSynthesisRequest,
+    MINIMAX_API_BASE_URL_ENV, MINIMAX_DEFAULT_BASE_URL,
+};
 pub use profile::{
     resolve_generation_profile, AudioSettings, Hundredths, ProfileDraft, ProfileError,
-    ProfileErrorReason, ProfileVerification, VerificationStatus, VoiceProfile, DEFAULT_API_KEY_ENV,
-    DEFAULT_MODEL, DEFAULT_VOICE_ID, SENSEAUDIO_PROVIDER,
+    ProfileErrorReason, ProfileVerification, VerificationStatus, VoiceProfile,
+    DEFAULT_API_KEY_ENV, DEFAULT_API_KEY_ENV_MINIMAX, DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION,
+    DEFAULT_MODEL, DEFAULT_VOICE_ID, MINIMAX_PROVIDER, SENSEAUDIO_PROVIDER,
+};
+pub use provider::{
+    CachedVoiceCatalogSource, CredentialKind, ProviderError, SpeechProvider, SynthesisResponse,
+    VoiceCatalogError, VoiceCatalogOutcome, SUPPORTED_PROVIDERS,
 };
 pub use rehydrate::{
     find_verified_exported_clip, ExportCandidateOrigin, ExportLookup, ExportRejection,
     ExportedBookIdentity, ExportedClipQuery, VerifiedExportedClip,
 };
+pub use provider::load_or_refresh_voice_catalog;
 pub use senseaudio::{
-    load_or_refresh_voice_catalog, CachedVoiceCatalogSource, SenseAudioClient, SenseAudioError,
-    SynthesisRequest, SynthesisResponse, VoiceCatalogError, VoiceCatalogOutcome,
-    SENSEAUDIO_API_BASE_URL_ENV, SENSEAUDIO_DEFAULT_BASE_URL,
+    SenseAudioClient, SynthesisRequest, SENSEAUDIO_API_BASE_URL_ENV, SENSEAUDIO_DEFAULT_BASE_URL,
 };
 pub use store::{
     SpeechConfig, SpeechStore, SpeechStoreError, SPEECH_CONFIG_SCHEMA_VERSION,
@@ -86,6 +96,103 @@ pub use text::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use std::path::PathBuf;
+
+/// 按当前配置选中的供应商适配器。
+///
+/// 这是产品层唯一接触 HTTP 客户端的地方：新增供应商只需在这里加一个变体，
+/// `generate_clip`、缓存、CLI 与 AppKit 都不需要知道具体是谁在合成。
+#[derive(Clone)]
+pub struct SpeechAdapter {
+    inner: AdapterInner,
+}
+
+#[derive(Clone)]
+enum AdapterInner {
+    /// SenseAudio。
+    SenseAudio {
+        /// 音色目录客户端。
+        catalog: SenseAudioClient,
+        /// 合成客户端；与目录分开持有，两者都只为单次请求读取密钥。
+        synthesis: SenseAudioClient,
+    },
+    /// MiniMax。
+    MiniMax {
+        /// 音色目录客户端。
+        catalog: MinimaxClient,
+        /// 合成客户端。
+        synthesis: MinimaxClient,
+    },
+}
+
+impl SpeechAdapter {
+    /// 按配置里的 provider 与 API Key 环境变量名构造适配器。
+    ///
+    /// 构造阶段**不读密钥**：缺 key 要等到真正发起请求时才报 `SPEECH_AUTH_FAILED`，
+    /// 这样 `speech profile show` 在没配 key 的机器上照样可用。
+    pub fn build(config: &SpeechConfig) -> Result<Self, SpeechError> {
+        let api_key_env = config.api_key_env.clone();
+        let inner = match SpeechProvider::parse(&config.profile.provider) {
+            Some(SpeechProvider::SenseAudio) => AdapterInner::SenseAudio {
+                catalog: SenseAudioClient::from_environment(&api_key_env)
+                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+                synthesis: SenseAudioClient::from_environment(&api_key_env)
+                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+            },
+            Some(SpeechProvider::MiniMax) => AdapterInner::MiniMax {
+                catalog: MinimaxClient::from_environment(&api_key_env)
+                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+                synthesis: MinimaxClient::from_environment(&api_key_env)
+                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+            },
+            None => {
+                // 配置校验已经拦过未知 provider；到这里说明配置被绕过或被手工改坏。
+                return Err(SpeechError::Profile(
+                    crate::speech::profile::ProfileError::new(
+                        Some("provider"),
+                        crate::speech::profile::ProfileErrorReason::UnsupportedProvider,
+                        Some(&config.profile.provider),
+                    ),
+                ));
+            }
+        };
+        Ok(Self { inner })
+    }
+
+    /// 当前实际使用的 provider 名。
+    pub fn provider(&self) -> &'static str {
+        match self.inner {
+            AdapterInner::SenseAudio { .. } => SpeechProvider::SenseAudio.as_str(),
+            AdapterInner::MiniMax { .. } => SpeechProvider::MiniMax.as_str(),
+        }
+    }
+
+    /// 拉取账号当前可见的音色目录。
+    pub async fn fetch_catalog(&self) -> Result<Vec<CatalogVoice>, ProviderError> {
+        match &self.inner {
+            AdapterInner::SenseAudio { catalog, .. } => catalog.fetch_catalog().await,
+            AdapterInner::MiniMax { catalog, .. } => catalog.fetch_catalog().await,
+        }
+    }
+
+    /// 发起一次同步合成；provider-neutral 请求在各家 adapter 内映射成自己的请求形状。
+    pub async fn synthesize(
+        &self,
+        request: &generate::SpeechSynthesisRequest,
+    ) -> Result<SynthesisResponse, ProviderError> {
+        match &self.inner {
+            AdapterInner::SenseAudio { synthesis, .. } => {
+                synthesis
+                    .synthesize(&senseaudio::SynthesisRequest::from(request))
+                    .await
+            }
+            AdapterInner::MiniMax { synthesis, .. } => {
+                synthesis
+                    .synthesize(&MinimaxSynthesisRequest::from(request))
+                    .await
+            }
+        }
+    }
+}
 
 /// `speech profile` 的操作名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +300,7 @@ pub enum SpeechError {
     /// Profile 本地校验失败。
     Profile(ProfileError),
     /// Voice Catalog 缓存或供应商访问失败。
-    VoiceCatalog(senseaudio::VoiceCatalogError),
+    VoiceCatalog(provider::VoiceCatalogError),
     /// 新鲜 Voice Catalog 明确没有这个音色。
     VoiceUnavailable {
         /// Speech Provider。
@@ -267,6 +374,20 @@ pub fn show_profile(store: &SpeechStore) -> Result<ProfileOutcome, SpeechError> 
     Ok(finish(ProfileOperation::Show, config, store, warnings))
 }
 
+/// 当前渠道与钱包组合下的默认密钥变量名。
+///
+/// 必须**同时**看渠道和钱包：只看渠道会拿 MiniMax 的按量默认值去和订阅变量名比较，
+/// 永远不相等，于是「切回按量计费」时变量名就再也切不回去了。
+fn default_key_env_for(config: &SpeechConfig) -> String {
+    match SpeechProvider::parse(&config.profile.provider) {
+        Some(provider) if provider.supports_credential_selection() => {
+            config.credential.default_api_key_env().to_string()
+        }
+        Some(provider) => provider.default_api_key_env().to_string(),
+        None => String::new(),
+    }
+}
+
 /// 设置全局 Voice Profile。
 ///
 /// 顺序固定：本地结构/范围校验 → API Key 环境变量名校验 → 目录可用性决策 → 落盘。
@@ -280,8 +401,35 @@ pub fn set_profile(
     let current = store.load_config().map_err(SpeechError::Storage)?;
     let profile =
         profile::resolve_profile(&current.profile, draft).map_err(SpeechError::Profile)?;
+
+    // 凭证先于 API Key 环境变量名决定：换了渠道或换了钱包，就必须换读哪个环境变量，
+    // 否则会拿着 SenseAudio 的环境变量名去调 MiniMax，得到一个毫无线索的 401。
+    let credential = match draft.credential.as_deref() {
+        Some(raw) => profile::resolve_credential(&profile.provider, raw)
+            .map_err(SpeechError::Profile)?,
+        None => {
+            let provider = SpeechProvider::parse(&profile.provider);
+            if provider.is_some_and(|provider| provider.supports_credential_selection()) {
+                current.credential
+            } else {
+                // SenseAudio 只有一个 Bearer 凭证；把历史配置里的选择抹平，避免展示一个
+                // 对当前渠道毫无意义的字段。
+                provider
+                    .map(|provider| provider.default_credential())
+                    .unwrap_or_default()
+            }
+        }
+    };
+    let provider_changed = profile.provider != current.profile.provider;
     let api_key_env = match draft.api_key_env {
         Some(ref raw) => profile::parse_api_key_env(raw).map_err(SpeechError::Profile)?,
+        // 只有在当前变量名还是「旧渠道/旧钱包的默认值」时才跟着换。用户显式指定的
+        // 变量名是他的选择，自动覆盖会让一次普通的计费方式切换静默改变密钥来源；
+        // 反过来，换渠道时带着上一家的默认变量名去调新供应商只会得到一个指向错误
+        // 变量的 401，所以那一种情况必须跟着换。
+        None if provider_changed || (credential != current.credential
+            && current.api_key_env == default_key_env_for(&current))
+        => credential.default_api_key_env().to_string(),
         None => current.api_key_env.clone(),
     };
 
@@ -305,6 +453,7 @@ pub fn set_profile(
 
     let config = SpeechConfig {
         api_key_env,
+        credential,
         profile,
         // 预算是独立维护项：profile set 不得悄悄把它重置回默认值。
         cache_budget_bytes: current.cache_budget_bytes,
@@ -315,7 +464,7 @@ pub fn set_profile(
 
 /// 恢复默认全局 Voice Profile。
 ///
-/// 只重置 Profile 本身；`api_key_env` 等非秘密配置项保持不变。不联网。
+/// 只重置 Profile 本身；`api_key_env`、`credential` 等非秘密配置项保持不变。不联网。
 pub fn reset_profile(store: &SpeechStore) -> Result<ProfileOutcome, SpeechError> {
     let mut config = store.load_config().map_err(SpeechError::Storage)?;
     config.profile = VoiceProfile::default();

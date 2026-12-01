@@ -186,7 +186,7 @@ Apple Books 的一条 Annotation 可以同时包含高亮原文和个人笔记�
   编码组合暂不进入产品合同；
 - Speech 领域错误使用稳定代码；供应商原始 code 和 trace ID 只放在可选 `details`。首版代码集
   至少包含 `INVALID_ANNOTATION_ID`、`SPEECH_CONTENT_UNAVAILABLE`、`SPEECH_PROFILE_INVALID`、
-  `SPEECH_VOICE_UNAVAILABLE`、`SPEECH_AUTH_FAILED`、`SPEECH_RATE_LIMITED`、
+  `SPEECH_VOICE_UNAVAILABLE`、`SPEECH_AUTH_FAILED`、`SPEECH_RATE_LIMITED`、`SPEECH_QUOTA_EXHAUSTED`、
   `SPEECH_PROVIDER_FAILED`、`SPEECH_RESULT_UNKNOWN`、`SPEECH_IN_PROGRESS`、
   `SPEECH_CACHE_CORRUPT`、`SPEECH_STORAGE_UNAVAILABLE`、`SPEECH_OUTPUT_FILE_EXISTS`、
   `SPEECH_EXPORT_MANIFEST_INVALID` 和 `SPEECH_CLIP_NOT_FOUND`。
@@ -255,6 +255,8 @@ Apple Books 的一条 Annotation 可以同时包含高亮原文和个人笔记�
 ## 非目标与后续决策
 
 - 本 ADR 不实现代码，也不确定所有 CLI flag 的最终拼写、网络 timeout 数值或播放器 UI；
+- `SPEECH_QUOTA_EXHAUSTED` 由 [`ADR 0010`](0010-second-speech-provider-and-credential-selection.md)
+  补充：账户额度耗尽（按量余额不足或订阅套餐用尽）是明确拒绝而非不确定结果，重放不会重复计费；
 - 本 ADR 不提供章节/整本有声书、自动生成、语音克隆或后台预生成；
 - 本 ADR 不授权 AppKit、TUI 或 Agent Data Skill 在首版调用远程 TTS；
 - 本 ADR 已关闭首版的产品边界和持久状态语义；精确 CLI、JSON、文件 schema、失败路径和测试

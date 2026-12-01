@@ -111,7 +111,7 @@ binary，也不调用 AI。
 见 [Releases](https://github.com/chenweil/apple-books-export/releases)：
 
 ```bash
-VERSION=0.3.5   # 换成 Release 里的实际版本号
+VERSION=0.3.6   # 换成 Release 里的实际版本号
 DMG=~/Downloads/Books-Exporter-${VERSION}-unsigned.dmg
 
 # 1. 挂载并拷入 Applications
@@ -217,9 +217,10 @@ clip——改了音色或任一音调参数就是另一条、另一次计费—�
   面板把这一层显示在「导出音频」旁边：应用导出过这本书就直接写进去；没导出过就提示先
   在书籍详情「导出」本书的 Markdown。写进别的目录导出依然会成功，但那份音频不会被任何
   笔记引用 —— Markdown 只在自己的导出目录里找音频链接；
-- 目前只呈现 **SenseAudio** 这一个已测试的渠道。边界与取舍见
-  [ADR 0008](docs/adr/0008-appkit-speech-entry.md)，供应商侧规则见
-  [ADR 0007](docs/adr/0007-annotation-speech-generation-boundary.md)；
+- 设置页可以切换语音渠道（**SenseAudio** / **MiniMax**）与计费方式。切换是两步：选渠道只浏览
+  该渠道的音色，按「应用」才提交，避免 app 指向用户只是在考虑、且没存密钥的渠道。
+  取舍见 [ADR 0010](docs/adr/0010-second-speech-provider-and-credential-selection.md)，
+  供应商侧规则见 [ADR 0007](docs/adr/0007-annotation-speech-generation-boundary.md)；
 - `speech export` 的全部参数都跟随 CLI 契约，图形界面不另立一套规则。
 
 > AppKit 语音路径的自动化覆盖仍是 mock：真实供应商验收是显式的本地 opt-in smoke，
@@ -236,7 +237,7 @@ clip——改了音色或任一音调参数就是另一条、另一次计费—�
 
 ```bash
 # tag 版本号必须与 Cargo.toml 的 version 完全一致
-git tag v0.3.5 && git push --tags
+git tag v0.3.6 && git push --tags
 ```
 
 流水线**在任何构建之前**先校验 tag 与 `Cargo.toml` 是否一致，不一致直接失败。
@@ -369,6 +370,13 @@ apple-books-exporter speech profile show
 # 设置（--voice-id 必填，精确匹配音色 ID）
 apple-books-exporter speech profile set --voice-id male_0004_a --speed 1.0 --volume 1.0 --pitch 0
 
+# 切换到 MiniMax，并按目录里真实存在的音色选择
+apple-books-exporter speech voices --provider minimax
+apple-books-exporter speech profile set --provider minimax --voice-id male-qn-qingse
+
+# MiniMax 改用订阅 Key（自动切到 MINIMAX_SUBSCRIPTION_KEY）
+apple-books-exporter speech profile set --provider minimax --credential subscription --voice-id male-qn-qingse
+
 # 恢复默认值（默认音色 male_0004_a，speed 1.0，volume 1.0，pitch 0，MP3/32000Hz）
 apple-books-exporter speech profile reset
 
@@ -378,8 +386,15 @@ apple-books-exporter speech profile show --json
 
 - 配置文件位于 `~/Library/Application Support/books-exporter/speech/config.json`，与当前
   工作目录、`--config` 和导出目录无关；
-- 该文件**只保存非秘密配置**和 API Key 的**环境变量名**（默认 `SENSEAUDIO_API_KEY`）。
+- 该文件**只保存非秘密配置**和 API Key 的**环境变量名**。默认值随渠道与计费方式而定：
+  SenseAudio 是 `SENSEAUDIO_API_KEY`，MiniMax 按量计费是 `MINIMAX_API_KEY`，
+  MiniMax 订阅是 `MINIMAX_SUBSCRIPTION_KEY`。切换渠道或计费方式会自动切到对应变量名。
   密钥值只从环境变量读取，永远不落盘；
+- `--provider` 接受 `senseaudio` 与 `minimax`。切换渠道且未显式给 `--model` 时回落到新渠道的
+  默认模型，并清空属于旧音色的 `emotion_label` / `style_label`；
+- `--credential` 接受 `api_points`（按量计费 API Key）与 `subscription`（订阅 Key），
+  **只在 MiniMax 上有效**。SenseAudio 只有一个 Bearer 凭证，传这个参数会直接返回
+  `SPEECH_PROFILE_INVALID`——静默接受会让用户以为配额切换了，实际毫无作用；
 - `speed` 取值 `0.5`–`2.0`，`volume` 取值 `0.01`–`10.0`，两者最多两位小数且不做四舍五入；
   `pitch` 为 `-12`–`12` 的整数。非法、非有限、需要舍入或越界的值都返回稳定错误
   `SPEECH_PROFILE_INVALID`（JSON 模式下带 `details.field` / `details.reason`）；
@@ -390,7 +405,7 @@ apple-books-exporter speech profile show --json
 
 ### 语音 Voice Catalog
 
-列出当前账号可用的 SenseAudio 音色。这是 `speech` 命令族里唯一会联网的浏览命令，
+列出当前账号可用的音色。这是 `speech` 命令族里唯一会联网的浏览命令，
 `profile` 命令仍然是纯本地操作。
 
 ```bash
@@ -400,12 +415,17 @@ apple-books-exporter speech voices
 # 强制刷新，绕过缓存
 apple-books-exporter speech voices --refresh
 
+# 只读查看另一个渠道的目录，不改变当前配置
+apple-books-exporter speech voices --provider minimax
+
 # 机器可读 JSON（成功只写 stdout，失败只写 stderr）
 apple-books-exporter speech voices --json
 ```
 
-- 目录缓存在 `~/Library/Application Support/books-exporter/speech/voices/senseaudio.json`；
+- 目录按渠道分别缓存到 `~/Library/Application Support/books-exporter/speech/voices/<provider>.json`；
   24 小时内直接复用，`--refresh` 强制绕过缓存；
+- `--provider <senseaudio|minimax>` 只读地查看另一个渠道的目录：**不写配置、不写 Voice Profile**。
+  这是切换渠道前必须的能力——`profile set` 要求音色对目标渠道可用，没有它就无法先看再选；
 - 刷新失败且存在旧目录时，人类输出和 JSON 都会标记 `stale=true`、保留 `fetched_at`，
   并返回 `stale_catalog` warning。旧目录**不是**当前账号权限的保证，不能授权语音生成；
 - 音色 ID 与情感/风格标签都来自供应商响应，不从 `voice_id` 后缀推断，也不生成目录里
@@ -629,8 +649,13 @@ AI 增强功能需要配置 LLM API。配置文件：`knowledge_config.json`
 - OpenAI (gpt-4o-mini, gpt-4o)
 - DeepSeek (deepseek-chat)
 - 通义千问 (qwen-turbo)
+- MiniMax (MiniMax-M3) — `base_url` 填 `https://api.minimax.cn/v1`
 - MiMo (mimo-v2.5-pro)
 - Ollama (本地)
+
+> MiniMax M 系列默认把 thinking 内嵌在 `content` 里（`<think>` 标签），会带崩卡片增强的
+> 严格 JSON 解析。`provider.rs` 已在请求体里带上 `reasoning_split: true`，让 thinking 走
+> `reasoning_content`、`content` 只留最终答案，无需额外配置。
 
 ## 项目结构
 

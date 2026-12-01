@@ -2,8 +2,7 @@
 
 use apple_books_exporter::speech::{
     self, machine as speech_machine, CachedVoiceCatalogSource, ProfileDraft, ProfileOutcome,
-    SpeechError, SpeechStore, SpeechStoreError, VoiceCatalogError, VoiceCatalogResponse,
-    SENSEAUDIO_PROVIDER,
+    SpeechError, SpeechStore, SpeechStoreError, VoiceCatalogResponse,
 };
 use apple_books_exporter::{
     build_enrich_prompt, generate_card, load_config, parse_llm_result, sanitize_filename,
@@ -171,11 +170,19 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SpeechCommands {
-    /// 浏览并缓存当前账号可用的 SenseAudio Voice Catalog
+    /// 浏览并缓存当前账号可用的 Voice Catalog
     Voices {
         /// 忽略 24 小时缓存并显式刷新
         #[arg(long)]
         refresh: bool,
+
+        /// 只读地查看另一个 provider 的目录，不改变当前配置
+        ///
+        /// 切换渠道前需要先看到目标渠道有哪些音色，而 `set` 又要求音色必须对目标
+        /// provider 可用——这是个鸡生蛋问题。这个参数只影响这一次查询，既不写配置，
+        /// 也不写 Voice Profile，但会照常把目录按 provider 分别缓存。
+        #[arg(long)]
+        provider: Option<String>,
 
         /// 以稳定的机器可读 JSON 输出
         #[arg(long)]
@@ -330,7 +337,7 @@ enum SpeechProfileCommands {
 
     /// 设置全局 Voice Profile（本地校验，不联网）
     Set {
-        /// Speech Provider（首版只支持 senseaudio）
+        /// Speech Provider（senseaudio 或 minimax）
         #[arg(long)]
         provider: Option<String>,
 
@@ -367,6 +374,13 @@ enum SpeechProfileCommands {
         /// API Key 环境变量名（只保存名字，不保存密钥）
         #[arg(long)]
         api_key_env: Option<String>,
+
+        /// 凭证种类：api_points（按量计费 API Key）或 subscription（订阅 Key）
+        ///
+        /// 目前只有 minimax 支持；两种凭证在 HTTP 层都是同一个 Bearer 头，
+        /// 区别只在计费侧。不显式指定 --api-key-env 时，切换凭证会自动切到对应的默认环境变量名。
+        #[arg(long, allow_hyphen_values = true)]
+        credential: Option<String>,
 
         /// 以稳定的机器可读 JSON 输出
         #[arg(long)]
@@ -467,8 +481,8 @@ async fn main() {
             base_url,
             api_key,
             model,
-            provider: _,
-        } => cmd_config(&cli.config, base_url, api_key, model),
+            provider,
+        } => cmd_config(&cli.config, base_url, api_key, model, provider),
     };
 
     if let Err(error) = result {
@@ -503,15 +517,17 @@ async fn cmd_speech(command: SpeechCommands) -> anyhow::Result<()> {
     match command {
         SpeechCommands::Voices {
             refresh,
+            provider,
             json: true,
         } => {
-            finish_machine(speech_voices_json(refresh).await);
+            finish_machine(speech_voices_json(refresh, provider.as_deref()).await);
             Ok(())
         }
         SpeechCommands::Voices {
             refresh,
+            provider,
             json: false,
-        } => cmd_speech_voices(refresh).await,
+        } => cmd_speech_voices(refresh, provider.as_deref()).await,
         SpeechCommands::Profile { command } => match command {
             SpeechProfileCommands::Show { json: true } => {
                 finish_machine(speech_profile_show_json());
@@ -528,6 +544,7 @@ async fn cmd_speech(command: SpeechCommands) -> anyhow::Result<()> {
                 volume,
                 pitch,
                 api_key_env,
+                credential,
                 json,
             } => {
                 let draft = ProfileDraft {
@@ -540,6 +557,7 @@ async fn cmd_speech(command: SpeechCommands) -> anyhow::Result<()> {
                     volume,
                     pitch,
                     api_key_env,
+                    credential,
                 };
                 if json {
                     finish_machine(speech_profile_set_json(draft));
@@ -764,10 +782,10 @@ async fn cmd_speech_generate(arguments: GenerateArguments) -> anyhow::Result<()>
     let api_key = std::env::var(&config.api_key_env)
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let client = speech::SenseAudioClient::from_environment(&config.api_key_env)
-        .map_err(|_| anyhow::anyhow!("无法构造 SenseAudio 客户端"))?;
-    // catalog 与合成用两个独立客户端副本：两者都只为单次请求读取密钥。
-    let synthesis_client = client.clone();
+    // 渠道选择在这里发生：CLI 只认「当前配置指向的 provider」，不认某一家供应商。
+    let adapter = speech::SpeechAdapter::build(&config).map_err(speech_error)?;
+    // catalog 与合成用两个独立副本：两者都只为单次请求读取密钥。
+    let catalog_adapter = adapter.clone();
 
     let outcome = speech::generate_clip(
         speech::GenerationInput {
@@ -785,11 +803,8 @@ async fn cmd_speech_generate(arguments: GenerateArguments) -> anyhow::Result<()>
         },
         api_key,
         chrono::Utc::now(),
-        || client.fetch_catalog(),
-        |request| {
-            let request = speech::to_adapter_request(&request);
-            async move { synthesis_client.synthesize(&request).await }
-        },
+        move || async move { catalog_adapter.fetch_catalog().await },
+        move |request| async move { adapter.synthesize(&request).await },
     )
     .await;
 
@@ -1204,16 +1219,19 @@ fn cmd_speech_profile_set(draft: ProfileDraft) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn speech_voices_json(refresh: bool) -> Result<String, MachineError> {
-    let outcome = load_speech_voice_catalog(refresh)
+async fn speech_voices_json(
+    refresh: bool,
+    provider_override: Option<&str>,
+) -> Result<String, MachineError> {
+    let outcome = load_speech_voice_catalog(refresh, provider_override)
         .await
         .map_err(|error| speech_machine::error_response(&error))?;
     serde_json::to_string(&VoiceCatalogResponse::new(&outcome))
         .map_err(|error| MachineError::protocol_serialization_failed(error.to_string()))
 }
 
-async fn cmd_speech_voices(refresh: bool) -> anyhow::Result<()> {
-    let outcome = load_speech_voice_catalog(refresh)
+async fn cmd_speech_voices(refresh: bool, provider: Option<&str>) -> anyhow::Result<()> {
+    let outcome = load_speech_voice_catalog(refresh, provider)
         .await
         .map_err(speech_error)?;
     print_voice_catalog(&outcome);
@@ -1222,17 +1240,29 @@ async fn cmd_speech_voices(refresh: bool) -> anyhow::Result<()> {
 
 async fn load_speech_voice_catalog(
     refresh: bool,
+    provider_override: Option<&str>,
 ) -> Result<speech::VoiceCatalogOutcome, SpeechError> {
     let store = speech_store()?;
-    let config = store.load_config().map_err(SpeechError::Storage)?;
-    let client = speech::SenseAudioClient::from_environment(&config.api_key_env)
-        .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?;
+    let mut config = store.load_config().map_err(SpeechError::Storage)?;
+    // 只读覆盖：不写回配置，只让这一次查询走另一个 provider 的适配器与默认密钥名。
+    if let Some(raw) = provider_override {
+        let provider = speech::SpeechProvider::parse(raw).ok_or_else(|| {
+            SpeechError::Profile(
+                speech::profile::ProfileError::unsupported_provider(raw),
+            )
+        })?;
+        config.profile.provider = provider.as_str().to_string();
+        config.credential = provider.default_credential();
+        config.api_key_env = config.credential.default_api_key_env().to_string();
+    }
+    let adapter = speech::SpeechAdapter::build(&config)?;
+    let provider = adapter.provider().to_string();
     let outcome = speech::load_or_refresh_voice_catalog(
         &store,
-        SENSEAUDIO_PROVIDER,
+        &provider,
         chrono::Utc::now(),
         refresh,
-        || client.fetch_catalog(),
+        move || async move { adapter.fetch_catalog().await },
     )
     .await
     .map_err(SpeechError::VoiceCatalog)?;
@@ -1333,6 +1363,12 @@ fn print_profile_outcome(verb: &str, outcome: &ProfileOutcome) {
     println!("  Verification: {}", profile.verification.status.as_str());
     if let Some(verified_at) = profile.verification.verified_at.as_deref() {
         println!("  Verified at: {verified_at}");
+    }
+    // 凭证种类只在真正支持选择的 provider 上才有意义；SenseAudio 只有一个 Bearer 凭证。
+    if let Some(provider) = speech::SpeechProvider::parse(&profile.provider) {
+        if provider.supports_credential_selection() {
+            println!("  Credential: {}", outcome.config.credential.description());
+        }
     }
     println!(
         "  API Key: 来自环境变量 {}（不保存密钥）",
@@ -1908,28 +1944,42 @@ fn cmd_cache(config_path: &PathBuf, book: usize) -> anyhow::Result<()> {
 fn cmd_config(
     config_path: &PathBuf,
     base_url: Option<String>,
-    model: Option<String>,
     api_key: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
 ) -> anyhow::Result<()> {
     println!("配置命令");
 
     // 读取现有配置
     let mut config = load_config(Some(config_path.as_path()))?;
 
-    // 更新配置
+    // 只在真的带了参数时才写盘。一个参数都不带的 `config` 语义是「看配置」，
+    // 而它此前也会回写：既无必要，又因为结构体少了几个键而静默丢掉它们
+    // （见 `ExtraFields`）。没有要改的东西就不落盘 —— 只读命令不该写文件。
+    let mut changed = false;
     if let Some(url) = base_url {
         config.llm.base_url = url;
+        changed = true;
     }
     if let Some(m) = model {
         config.llm.model = m;
+        changed = true;
     }
     if let Some(key) = api_key {
         config.llm.api_key = key;
+        changed = true;
+    }
+    if let Some(p) = provider {
+        config.llm.provider = p;
+        changed = true;
     }
 
-    // 保存配置
-    save_config(&config, Some(config_path.as_path()))?;
-    println!("配置已保存！\n");
+    if changed {
+        save_config(&config, Some(config_path.as_path()))?;
+        println!("配置已保存！\n");
+    } else {
+        println!("未提供任何选项，仅展示当前配置（未写入文件）。\n");
+    }
 
     // 显示当前配置（api_key 隐藏显示）
     println!("当前配置：");
