@@ -180,7 +180,7 @@ swift test                # 82 项 XCTest
 ./Scripts/verify-ui.sh    # 128 条 UI 断言回归探针
 ```
 
-`appkit` CI job（`macos-14`）在每次 push 到 `main` 以及每个 PR 上执行上面三条命令。
+`appkit` CI job（`macos-15`；`macos-14` 于 2026-11-02 退役）在每次 push 到 `main` 以及每个 PR 上执行上面三条命令。
 该 job 不固定 Swift 版本，而是打印 runner 自带的 `swift --version`；源码须同时兼容
 `appkit/Package.swift` 声明的 5.9 与 runner 当时提供的工具链。`verify-ui.sh` 额外以
 `-swift-version 5` 编译探针，避免它继承本机工具链的语言模式默认值。
