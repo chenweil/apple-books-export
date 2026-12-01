@@ -111,10 +111,8 @@ impl PythonMockProvider {
     }
 
     fn summary(&self) -> Value {
-        serde_json::from_str(
-            &fs::read_to_string(&self.summary_path).expect("mock request summary"),
-        )
-        .expect("summary is JSON")
+        serde_json::from_str(&fs::read_to_string(&self.summary_path).expect("mock request summary"))
+            .expect("summary is JSON")
     }
 }
 
@@ -230,7 +228,9 @@ impl Fixture {
     /// 指向 mock provider 的命令；base url 是显式注入，dead-proxy 变量已全部移除。
     fn run_with(&self, args: &[&str], provider: &PythonMockProvider, key: Option<&str>) -> Output {
         let mut command = self.command();
-        command.args(args).env("MINIMAX_API_BASE_URL", &provider.base_url);
+        command
+            .args(args)
+            .env("MINIMAX_API_BASE_URL", &provider.base_url);
         if let Some(key) = key {
             command.env("MINIMAX_API_KEY", key);
         }
@@ -316,7 +316,10 @@ fn assert_stable_error_envelope(error: &Value, context: &str) {
     let remediation = error["error"]["remediation"]
         .as_str()
         .unwrap_or_else(|| panic!("{context} error `{code}` must carry actionable remediation"));
-    assert!(remediation.len() > 20, "{context} remediation is not actionable");
+    assert!(
+        remediation.len() > 20,
+        "{context} remediation is not actionable"
+    );
     let text = serde_json::to_string(error).expect("serialize error envelope");
     for forbidden in [TEST_KEY, SECRET_CANARY, HIGHLIGHT_TEXT, "Bearer "] {
         assert!(
@@ -407,8 +410,7 @@ fn choosing_a_voice_id_from_the_other_namespace_is_still_exact_matching() {
         "--json",
     ]));
     assert_eq!(
-        spaced["receipt"]["profile"]["voice_id"],
-        MINIMAX_SPACED_VOICE_ID,
+        spaced["receipt"]["profile"]["voice_id"], MINIMAX_SPACED_VOICE_ID,
         "a legitimate MiniMax voice id containing spaces must round-trip verbatim"
     );
 }
@@ -461,7 +463,8 @@ fn switching_the_credential_kind_moves_the_default_key_env_between_the_two_minim
          profile says api_points while still reading the subscription key"
     );
     assert_eq!(
-        fixture.config()["credential"], serde_json::json!("api_points"),
+        fixture.config()["credential"],
+        serde_json::json!("api_points"),
         "the credential kind is persisted state and must survive a reload"
     );
 }
@@ -488,7 +491,8 @@ fn an_explicit_api_key_env_wins_over_the_automatic_per_credential_default() {
         "an explicit --api-key-env must be stored verbatim"
     );
     assert_eq!(
-        fixture.config()["api_key_env"], "CUSTOM_MINIMAX_KEY",
+        fixture.config()["api_key_env"],
+        "CUSTOM_MINIMAX_KEY",
         "the explicit name must be persisted, not just echoed in the receipt"
     );
 
@@ -546,7 +550,10 @@ fn a_credential_kind_the_provider_does_not_offer_is_rejected_before_any_network_
          would tell the user their quota switched when nothing changed"
     );
     assert_eq!(rejected["error"]["details"]["field"], "credential");
-    assert_eq!(rejected["error"]["details"]["reason"], "unsupported_credential");
+    assert_eq!(
+        rejected["error"]["details"]["reason"],
+        "unsupported_credential"
+    );
     assert_stable_error_envelope(&rejected, "profile set (unsupported credential)");
 
     // 必须在**联网之前**失败：profile set 根本不联网，但 mock 必须证明这条命令
@@ -616,13 +623,7 @@ fn an_unknown_provider_name_is_rejected_by_profile_set_and_by_the_voices_preview
     assert_eq!(set["error"]["details"]["reason"], "unsupported_provider");
     assert_stable_error_envelope(&set, "profile set (unknown provider)");
 
-    let voices = failed(&fixture.run(&[
-        "speech",
-        "voices",
-        "--provider",
-        "elevenlabs",
-        "--json",
-    ]));
+    let voices = failed(&fixture.run(&["speech", "voices", "--provider", "elevenlabs", "--json"]));
     assert_eq!(voices["error"]["code"], "SPEECH_PROFILE_INVALID");
     assert_eq!(voices["error"]["details"]["field"], "provider");
     assert_eq!(voices["error"]["details"]["reason"], "unsupported_provider");
@@ -662,7 +663,9 @@ fn previewing_the_minimax_catalog_is_read_only_and_leaves_the_stored_profile_unt
         .expect("voices array")
         .clone();
     assert!(
-        voices.iter().any(|voice| voice["voice_id"] == MINIMAX_VOICE_ID),
+        voices
+            .iter()
+            .any(|voice| voice["voice_id"] == MINIMAX_VOICE_ID),
         "the MiniMax preview must list the target channel's voices, got {voices:?}"
     );
     assert!(

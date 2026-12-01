@@ -36,11 +36,11 @@ use crate::speech::profile::{
     resolve_generation_profile, ProfileDraft, ProfileError, VoiceProfile, DEFAULT_MODEL,
     DEFAULT_VOICE_ID, SENSEAUDIO_PROVIDER,
 };
-use crate::speech::rehydrate::{
-    find_verified_exported_clip, ExportedBookIdentity, ExportedClipQuery,
-};
 use crate::speech::provider::{
     load_or_refresh_voice_catalog, ProviderError, SynthesisResponse, VoiceCatalogError,
+};
+use crate::speech::rehydrate::{
+    find_verified_exported_clip, ExportedBookIdentity, ExportedClipQuery,
 };
 use crate::speech::senseaudio::SynthesisRequest;
 use crate::speech::store::{SpeechStore, SpeechStoreError};
@@ -938,18 +938,18 @@ pub fn to_adapter_request(request: &SpeechSynthesisRequest) -> SynthesisRequest 
 
 impl From<&SpeechSynthesisRequest> for SynthesisRequest {
     fn from(request: &SpeechSynthesisRequest) -> Self {
-    SynthesisRequest {
-        model: request.model.clone(),
-        text: request.text.clone(),
-        voice_id: request.voice_id.clone(),
-        speed: request.speed_x100 as f64 / 100.0,
-        volume: request.volume_x100 as f64 / 100.0,
-        pitch: request.pitch,
-        audio_format: request.audio_format.clone(),
-        sample_rate: request.sample_rate,
-        bitrate: request.bitrate,
-        channel: request.channel,
-    }
+        SynthesisRequest {
+            model: request.model.clone(),
+            text: request.text.clone(),
+            voice_id: request.voice_id.clone(),
+            speed: request.speed_x100 as f64 / 100.0,
+            volume: request.volume_x100 as f64 / 100.0,
+            pitch: request.pitch,
+            audio_format: request.audio_format.clone(),
+            sample_rate: request.sample_rate,
+            bitrate: request.bitrate,
+            channel: request.channel,
+        }
     }
 }
 
@@ -1176,10 +1176,7 @@ impl DeclaredAudio {
 }
 
 /// provider 成功但音频不可用记 `provider_succeeded_artifact_missing`，同样阻塞普通重放。
-fn map_provider_error(
-    error: &ProviderError,
-    attempt_id: &str,
-) -> (GenerationError, AttemptStatus) {
+fn map_provider_error(error: &ProviderError, attempt_id: &str) -> (GenerationError, AttemptStatus) {
     match error {
         ProviderError::MissingApiKey | ProviderError::AuthenticationFailed => (
             GenerationError::MissingApiKey,

@@ -1247,9 +1247,7 @@ async fn load_speech_voice_catalog(
     // 只读覆盖：不写回配置，只让这一次查询走另一个 provider 的适配器与默认密钥名。
     if let Some(raw) = provider_override {
         let provider = speech::SpeechProvider::parse(raw).ok_or_else(|| {
-            SpeechError::Profile(
-                speech::profile::ProfileError::unsupported_provider(raw),
-            )
+            SpeechError::Profile(speech::profile::ProfileError::unsupported_provider(raw))
         })?;
         config.profile.provider = provider.as_str().to_string();
         config.credential = provider.default_credential();
