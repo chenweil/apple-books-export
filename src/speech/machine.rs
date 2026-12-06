@@ -118,6 +118,71 @@ pub struct VoiceCatalogResponse {
     pub receipt: VoiceCatalogReceipt,
 }
 
+/// `speech voice` 的 Machine JSON 响应。
+#[derive(Debug, Serialize)]
+pub struct CustomVoiceResponse {
+    /// 与现有 Machine JSON 协议一致的 schema 版本。
+    pub schema_version: u32,
+    /// 自定义音色收据。
+    pub receipt: CustomVoiceReceipt,
+}
+
+impl CustomVoiceResponse {
+    /// 从操作结果构造响应。
+    pub fn new(
+        operation: &'static str,
+        provider: &str,
+        voices: &[crate::speech::catalog::CatalogVoice],
+        voice_id: Option<&str>,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            receipt: CustomVoiceReceipt {
+                operation,
+                provider: provider.to_string(),
+                voices: voices.iter().map(CustomVoiceDto::from).collect(),
+                voice_id: voice_id.map(str::to_string),
+            },
+        }
+    }
+}
+
+/// 一次自定义音色操作的收据。
+#[derive(Debug, Serialize)]
+pub struct CustomVoiceReceipt {
+    /// 稳定操作名：`voice_add` / `voice_remove` / `voice_list`。
+    pub operation: &'static str,
+    /// 操作针对的 Speech Provider。
+    pub provider: String,
+    /// 操作完成后本机保存的完整列表。
+    pub voices: Vec<CustomVoiceDto>,
+    /// 被加入或移除的条目 ID；`voice_list` 不带这个字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<String>,
+}
+
+/// 用户自定义音色的机器表示。
+#[derive(Debug, Serialize)]
+pub struct CustomVoiceDto {
+    /// 供应商的音色 ID。
+    pub voice_id: String,
+    /// 用户给的展示名（未给时是供应商返回的标题）。
+    pub voice_name: String,
+    /// 供应商返回的创建时间。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_time: Option<String>,
+}
+
+impl From<&crate::speech::catalog::CatalogVoice> for CustomVoiceDto {
+    fn from(voice: &crate::speech::catalog::CatalogVoice) -> Self {
+        Self {
+            voice_id: voice.voice_id.clone(),
+            voice_name: voice.voice_name.clone(),
+            created_time: voice.created_time.clone(),
+        }
+    }
+}
+
 /// `speech voices` 的收据。
 #[derive(Debug, Serialize)]
 pub struct VoiceCatalogReceipt {
@@ -799,6 +864,36 @@ pub fn voice_unavailable(provider: &str, voice_id: &str) -> MachineError {
     )
 }
 
+/// 渠道不支持按 ID 查询单个音色，因而不能接受手填条目。
+pub fn voice_import_unsupported(provider: &str) -> MachineError {
+    machine_error(
+        "SPEECH_VOICE_IMPORT_UNSUPPORTED",
+        format!("Provider '{provider}' cannot look up a single voice by id."),
+        "Browse the provider catalog with `apple-books-exporter speech voices` and choose a voice from it instead.",
+        json!({
+            "provider": provider,
+            "reason": "voice_import_unsupported",
+        }),
+    )
+}
+
+/// 把 envelope 里的 `details.provider` 换成实际渠道。
+///
+/// `ProviderError` 刻意不带 provider：它只描述「本地能确定的事实」，不该反过来依赖
+/// 渠道注册表。因此这个标签只能由知道当前配置的调用方补上。它曾经写死 `senseaudio`：
+/// 接入第二家渠道之后，一次 MiniMax 鉴权失败会告诉机器消费者是 SenseAudio 失败了，
+/// 而错误里唯一的线索就是这个词。
+///
+/// 信封里没有 `provider` 字段时什么也不做（例如 `unsupported_provider` 这类错误）。
+pub fn with_provider(mut error: MachineError, provider: &str) -> MachineError {
+    if let Some(details) = error.details.as_mut().and_then(|value| value.as_object_mut()) {
+        if details.contains_key("provider") {
+            details.insert("provider".to_string(), json!(provider));
+        }
+    }
+    error
+}
+
 /// 映射 Voice Catalog 缓存/供应商失败；不暴露凭证或原始响应。
 ///
 /// catalog 路径可能是文件而不是目录。这里按路径的文件系统类型区分 remediation，
@@ -817,7 +912,7 @@ pub fn voice_catalog_error(error: &VoiceCatalogError) -> MachineError {
         VoiceCatalogError::Provider(error) => machine_error(
             error.machine_code(),
             error.to_string(),
-            "Verify the SenseAudio API key and endpoint, then retry the Voice Catalog refresh.",
+            "Check the speech channel's API key variable (reported by `speech profile show`) and its endpoint, then retry the Voice Catalog refresh.",
             json!({
                 "provider": "senseaudio",
                 "reason": error.reason_code(),
@@ -848,6 +943,7 @@ pub fn error_response(error: &SpeechError) -> MachineError {
         SpeechError::VoiceUnavailable { provider, voice_id } => {
             voice_unavailable(provider, voice_id)
         }
+        SpeechError::VoiceImportUnsupported { provider } => voice_import_unsupported(provider),
     }
 }
 
@@ -891,6 +987,7 @@ pub const STABLE_SPEECH_ERROR_CODES: &[&str] = &[
     // Voice Profile 与目录。
     "SPEECH_PROFILE_INVALID",
     "SPEECH_VOICE_UNAVAILABLE",
+    "SPEECH_VOICE_IMPORT_UNSUPPORTED",
     // provider 语义。
     "SPEECH_AUTH_FAILED",
     "SPEECH_RATE_LIMITED",

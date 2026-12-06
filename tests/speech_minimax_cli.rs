@@ -691,6 +691,85 @@ fn previewing_the_minimax_catalog_is_read_only_and_leaves_the_stored_profile_unt
 }
 
 #[test]
+fn the_voices_preview_reads_the_wallet_it_was_asked_for() {
+    let fixture = Fixture::new();
+    let provider = PythonMockProvider::start(&["--provider", "minimax"]);
+
+    // 只有订阅 Key 在环境里。不指定计费方式时 CLI 会去读按量 Key，因此必须报缺 key、
+    // 且一个请求都不发：把订阅 Key 当成按量 Key 发出去只会得到一个指向正确变量名的 401。
+    let missing = failed(
+        &fixture
+            .command()
+            .env("MINIMAX_API_BASE_URL", &provider.base_url)
+            .env("MINIMAX_SUBSCRIPTION_KEY", TEST_KEY)
+            .args(["speech", "voices", "--provider", "minimax", "--json"])
+            .output()
+            .expect("run CLI"),
+    );
+    assert_eq!(missing["error"]["code"], "SPEECH_AUTH_FAILED");
+    assert_eq!(missing["error"]["details"]["reason"], "missing_api_key");
+    assert!(
+        provider.voice_requests().is_empty(),
+        "a missing key must not reach the provider, got {:?}",
+        provider.voice_requests()
+    );
+
+    // 指定 subscription 后才会真的用订阅 Key 发请求；目录仍然只是预览。
+    let value = succeeded(
+        &fixture
+            .command()
+            .env("MINIMAX_API_BASE_URL", &provider.base_url)
+            .env("MINIMAX_SUBSCRIPTION_KEY", TEST_KEY)
+            .args([
+                "speech",
+                "voices",
+                "--provider",
+                "minimax",
+                "--credential",
+                "subscription",
+                "--json",
+            ])
+            .output()
+            .expect("run CLI"),
+    );
+    assert_eq!(value["receipt"]["provider"], "minimax");
+    let requests = provider.voice_requests();
+    assert_eq!(requests.len(), 1, "got {requests:?}");
+    assert_eq!(
+        requests[0]["authorization_valid"], true,
+        "the preview must authenticate with the wallet it was asked for"
+    );
+
+    assert!(
+        !fixture.config_path().exists(),
+        "`--credential` is a read-only override and must not create a configuration"
+    );
+}
+
+#[test]
+fn a_credential_kind_is_rejected_by_the_voices_preview_where_it_does_not_apply() {
+    let fixture = Fixture::new();
+
+    // SenseAudio 只有一个钱包：静默接受会让用户以为配额切了，实际毫无作用。
+    let rejected = failed(&fixture.run(&[
+        "speech",
+        "voices",
+        "--provider",
+        "senseaudio",
+        "--credential",
+        "subscription",
+        "--json",
+    ]));
+    assert_eq!(rejected["error"]["code"], "SPEECH_PROFILE_INVALID");
+    assert_eq!(rejected["error"]["details"]["field"], "credential");
+    assert_eq!(
+        rejected["error"]["details"]["reason"],
+        "unsupported_credential"
+    );
+    assert_stable_error_envelope(&rejected, "speech voices (unsupported credential)");
+}
+
+#[test]
 fn the_voices_preview_reports_a_minimax_authorization_failure_as_a_stable_code() {
     let fixture = Fixture::new();
     let provider = PythonMockProvider::start(&["--provider", "minimax"]);
@@ -702,6 +781,11 @@ fn the_voices_preview_reports_a_minimax_authorization_failure_as_a_stable_code()
         Some("wrong-key"),
     ));
     assert_eq!(rejected["error"]["code"], "SPEECH_AUTH_FAILED");
+    assert_eq!(
+        rejected["error"]["details"]["provider"], "minimax",
+        "the failure envelope must name the channel that actually failed; it used to say \
+         `senseaudio` for every provider"
+    );
     assert_stable_error_envelope(&rejected, "speech voices (unauthorized)");
 
     assert!(

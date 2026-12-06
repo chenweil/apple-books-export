@@ -20,10 +20,16 @@ pub enum SpeechProvider {
     SenseAudio,
     /// MiniMax 开放平台语音合成。
     MiniMax,
+    /// Fish Audio 语音合成。
+    FishAudio,
 }
 
 /// 已支持 provider 的稳定字符串，按此顺序遍历。
-pub const SUPPORTED_PROVIDERS: &[SpeechProvider] = &[SpeechProvider::SenseAudio, SpeechProvider::MiniMax];
+pub const SUPPORTED_PROVIDERS: &[SpeechProvider] = &[
+    SpeechProvider::SenseAudio,
+    SpeechProvider::MiniMax,
+    SpeechProvider::FishAudio,
+];
 
 impl SpeechProvider {
     /// 稳定的机器可读标识，也是 `config.json` 与 Machine JSON 里的取值。
@@ -31,6 +37,7 @@ impl SpeechProvider {
         match self {
             Self::SenseAudio => "senseaudio",
             Self::MiniMax => "minimax",
+            Self::FishAudio => "fishaudio",
         }
     }
 
@@ -42,6 +49,9 @@ impl SpeechProvider {
         match raw.trim().to_ascii_lowercase().as_str() {
             "senseaudio" => Some(Self::SenseAudio),
             "minimax" => Some(Self::MiniMax),
+            // 官方站点与文档叫 "Fish Audio"，命令行上一个词更方便；三个名字都收，
+            // 但 `as_str` 永远输出规范形式，因此配置里不会出现别名。
+            "fishaudio" | "fish-audio" | "fish" => Some(Self::FishAudio),
             _ => None,
         }
     }
@@ -51,6 +61,7 @@ impl SpeechProvider {
         match self {
             Self::SenseAudio => "SENSEAUDIO_API_KEY",
             Self::MiniMax => crate::speech::profile::DEFAULT_API_KEY_ENV_MINIMAX,
+            Self::FishAudio => crate::speech::profile::DEFAULT_API_KEY_ENV_FISH,
         }
     }
 
@@ -59,6 +70,7 @@ impl SpeechProvider {
         match self {
             Self::SenseAudio => CredentialKind::ApiPoints,
             Self::MiniMax => CredentialKind::ApiPoints,
+            Self::FishAudio => CredentialKind::ApiPoints,
         }
     }
 
@@ -67,6 +79,9 @@ impl SpeechProvider {
         match self {
             Self::SenseAudio => "sensenova-tts-2.0",
             Self::MiniMax => "speech-2.8-hd",
+            // Fish Audio 的 `s3-pro-free` 与 `s3-pro` 是同一个模型，差别只在计费与
+            // 公平使用限制。默认取免费档：没有充值也能真的跑通一次。
+            Self::FishAudio => crate::speech::profile::DEFAULT_MODEL_FISH,
         }
     }
 
@@ -78,12 +93,44 @@ impl SpeechProvider {
         match self {
             Self::SenseAudio => "male_0004_a",
             Self::MiniMax => "male-qn-qingse",
+            Self::FishAudio => crate::speech::profile::DEFAULT_VOICE_ID_FISH,
         }
     }
 
     /// 该 provider 是否支持在订阅 Key 与按量计费 API Key 之间切换。
     pub const fn supports_credential_selection(self) -> bool {
         matches!(self, Self::MiniMax)
+    }
+
+    /// 该渠道在该钱包下默认读取的密钥变量名。
+    ///
+    /// 两个维度不能搞混：支持凭证选择的渠道由钱包决定变量名，其余渠道只有一个钱包，
+    /// 变量名只能来自渠道本身。统一用 `credential.default_api_key_env()` 会得出
+    /// `MINIMAX_API_KEY`——切到 SenseAudio 或 Fish Audio 后就会拿着 MiniMax 的变量名
+    /// 去调别家，得到一个指向错误变量名的 401。
+    pub const fn default_api_key_env_for(self, credential: CredentialKind) -> &'static str {
+        if self.supports_credential_selection() {
+            credential.default_api_key_env()
+        } else {
+            self.default_api_key_env()
+        }
+    }
+
+    /// 该 provider 是否接受声调（pitch）参数。
+    ///
+    /// Fish Audio 的 TTS 合同没有 pitch 字段：发过去只会被忽略。profile 因此不能
+    /// 声称一个供应商做不到的参数，否则同一个 profile 在两个渠道上会给出不同的声音。
+    pub const fn supports_pitch(self) -> bool {
+        !matches!(self, Self::FishAudio)
+    }
+
+    /// 该 provider 是否支持按 ID 查询单个音色。
+    ///
+    /// 这是「自定义音色」能力的前提：用户手填一个 ID 时，渠道必须能回答「这个 ID
+    /// 真的存在吗」。答不出来的渠道不能接受手填条目，否则一个拼错的 ID 会一路
+    /// 通过本地目录校验，直到生成时才被供应商拒绝。
+    pub const fn supports_voice_lookup(self) -> bool {
+        matches!(self, Self::FishAudio)
     }
 }
 
@@ -254,6 +301,21 @@ impl fmt::Display for ProviderError {
     }
 }
 
+/// 按 ID 查询单个音色的结果。
+///
+/// 不是所有渠道都能单个查：Fish Audio 有 `GET /model/{id}`，另外两家只能拉整份目录。
+/// 用三个状态而不是 `Option`，是因为「不支持」与「没有这个音色」对用户是两件
+/// 完全不同的事——前者是渠道能力限制，后者是 ID 错了。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceLookup {
+    /// 该渠道不支持按 ID 查询单个音色。
+    Unsupported,
+    /// 供应商确实有这个音色。
+    Found(CatalogVoice),
+    /// 供应商明确表示没有（或存在但不可用）这个音色。
+    Missing,
+}
+
 /// 一次成功合成后的音频字节与供应商用量/trace 元数据。
 ///
 /// 这是供应商中立的成功形状：各家 adapter 负责把自己的响应翻译到这里。
@@ -378,7 +440,7 @@ where
 
     match fetch().await {
         Ok(voices) => {
-            let catalog = VoiceCatalog {
+            let mut catalog = VoiceCatalog {
                 provider: provider.to_string(),
                 fetched_at: now,
                 voices,
@@ -386,7 +448,9 @@ where
             catalog
                 .validate()
                 .map_err(|_| ProviderError::InvalidResponse)?;
+            // 先落盘未合并的版本：目录文件只存「供应商返回了什么」。
             store.save_voice_catalog(&catalog)?;
+            store.merge_custom_voices(&mut catalog);
             let warnings = if catalog.voices.is_empty() {
                 vec![SpeechWarning::empty_catalog()]
             } else {

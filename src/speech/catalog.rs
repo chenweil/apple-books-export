@@ -21,6 +21,12 @@ pub enum CatalogSourceType {
     Cloned,
     /// 当前账号的生成音色。
     Generated,
+    /// 用户自己在本地加入的音色条目。
+    ///
+    /// 不是供应商返回的分组：公共音色库有上千条，目录只取一页，用户要用的那个
+    /// 往往不在里面。这类条目的可用性由本地背书，但真伪仍由各 adapter 在加入时
+    /// 向供应商核实；核实不到就拒绝加入。
+    Custom,
 }
 
 impl CatalogSourceType {
@@ -30,6 +36,7 @@ impl CatalogSourceType {
             Self::System => "system",
             Self::Cloned => "cloned",
             Self::Generated => "generated",
+            Self::Custom => "custom",
         }
     }
 }

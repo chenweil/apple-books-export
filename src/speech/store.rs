@@ -7,7 +7,7 @@
 //! 配置文件只保存非秘密字段：Voice Profile 与 API Key 的**环境变量名**。
 //! 任何密钥值都不会进入这个文件。
 
-use crate::speech::catalog::VoiceCatalog;
+use crate::speech::catalog::{CatalogVoice, VoiceCatalog};
 use crate::speech::profile::{
     parse_api_key_env, ProfileError, ProfileVerification, VerificationStatus, VoiceProfile,
     DEFAULT_API_KEY_ENV,
@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 pub const SPEECH_CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Voice Catalog 缓存的 schema 版本。
 pub const VOICE_CATALOG_SCHEMA_VERSION: u32 = 1;
+/// 本机自定义音色文件的 schema 版本。
+pub const CUSTOM_VOICE_SCHEMA_VERSION: u32 = 1;
 /// 配置文件文件名。
 const CONFIG_FILE_NAME: &str = "config.json";
 /// Voice Catalog 缓存目录名。
@@ -151,6 +153,78 @@ impl SpeechStore {
         self.root.join(CONFIG_TMP_FILE_NAME)
     }
 
+    /// 某个 provider 的自定义音色文件路径。
+    ///
+    /// 与目录缓存分开存放：目录缓存可以被一次刷新整个替换，而用户手填的条目
+    /// 不能因为一次刷新就消失。
+    pub fn custom_voice_path(&self, provider: &str) -> PathBuf {
+        let safe_provider = if is_safe_provider_name(provider) {
+            provider
+        } else {
+            "invalid-provider"
+        };
+        self.root
+            .join(VOICE_CATALOG_DIR_NAME)
+            .join(format!("{safe_provider}.custom.json"))
+    }
+
+    /// 读取某个 provider 的自定义音色条目。
+    ///
+    /// 文件缺失、损坏或属于别的 provider 时返回空列表：这些条目是用户手填的，
+    /// 丢了可以重新加，而一个手写文件不应让每一次目录读取 / 语音生成都失败。
+    pub fn load_custom_voices(&self, provider: &str) -> Result<Vec<CatalogVoice>, SpeechStoreError> {
+        let path = self.custom_voice_path(provider);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let Ok(file) = serde_json::from_str::<CustomVoiceFile>(&text) else {
+            return Ok(Vec::new());
+        };
+        if file.schema_version != CUSTOM_VOICE_SCHEMA_VERSION || file.provider != provider {
+            return Ok(Vec::new());
+        }
+        Ok(file.voices)
+    }
+
+    /// 原子写入某个 provider 的自定义音色条目。
+    pub fn save_custom_voices(
+        &self,
+        provider: &str,
+        voices: &[CatalogVoice],
+    ) -> Result<(), SpeechStoreError> {
+        if !is_safe_provider_name(provider) {
+            return Err(SpeechStoreError::Unavailable {
+                path: self.custom_voice_path(provider),
+                message: "the provider name is not a safe catalog identifier".to_string(),
+            });
+        }
+        let directory = self.root.join(VOICE_CATALOG_DIR_NAME);
+        fs::create_dir_all(&directory)
+            .map_err(|error| SpeechStoreError::unavailable(&directory, error))?;
+        let path = self.custom_voice_path(provider);
+        let temporary = path.with_extension("json.tmp");
+        let file = CustomVoiceFile {
+            schema_version: CUSTOM_VOICE_SCHEMA_VERSION,
+            provider: provider.to_string(),
+            voices: voices.to_vec(),
+        };
+        let mut json = serde_json::to_string_pretty(&file).map_err(|error| {
+            SpeechStoreError::Unavailable {
+                path: directory.clone(),
+                message: format!("could not serialize the custom voice list: {error}"),
+            }
+        })?;
+        json.push('\n');
+        write_synced(&temporary, json.as_bytes())
+            .map_err(|error| SpeechStoreError::unavailable(&temporary, error))?;
+        fs::rename(&temporary, &path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            SpeechStoreError::unavailable(&path, error)
+        })?;
+        Ok(())
+    }
+
     /// 读取配置；文件不存在时返回 ADR 0007 的默认 Profile，不创建任何目录。
     pub fn load_config(&self) -> Result<SpeechConfig, SpeechStoreError> {
         let path = self.config_path();
@@ -232,7 +306,33 @@ impl SpeechStore {
                 path,
                 message: format!("the Voice Catalog cache is invalid: {error}"),
             })?;
+        let mut catalog = catalog;
+        self.merge_custom_voices(&mut catalog);
         Ok(Some(catalog))
+    }
+
+    /// 把本机自定义音色并入一个目录。
+    ///
+    /// 同一个 ID 两边都有时，**用户条目优先**（原地替换，保留位置）：用户既然手动加了
+    /// 一个名字，`speech voice list` 与 `speech voices` 就必须显示同一个名字，否则同一
+    /// 个音色在两个命令里叫两个名字，而下拉框里显示哪个取决于先读到了谁。
+    ///
+    /// 并入而不是写回：`voices/<provider>.json` 必须继续保持「供应商返回了什么」
+    /// 这个诚实含义，用户手填的条目只存在于 `voices/<provider>.custom.json`。
+    pub fn merge_custom_voices(&self, catalog: &mut VoiceCatalog) {
+        for voice in self
+            .load_custom_voices(&catalog.provider)
+            .unwrap_or_default()
+        {
+            match catalog
+                .voices
+                .iter()
+                .position(|existing| existing.voice_id == voice.voice_id)
+            {
+                Some(index) => catalog.voices[index] = voice,
+                None => catalog.voices.push(voice),
+            }
+        }
     }
 
     /// 原子写入非秘密的 provider Voice Catalog 缓存。
@@ -404,6 +504,14 @@ struct AudioFile {
     sample_rate: u32,
     bitrate: u32,
     channel: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomVoiceFile {
+    schema_version: u32,
+    provider: String,
+    voices: Vec<CatalogVoice>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

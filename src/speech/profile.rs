@@ -13,16 +13,31 @@ use crate::speech::provider::{CredentialKind, SpeechProvider, SUPPORTED_PROVIDER
 pub const SENSEAUDIO_PROVIDER: &str = "senseaudio";
 /// MiniMax provider 名。
 pub const MINIMAX_PROVIDER: &str = "minimax";
+/// Fish Audio provider 名。
+pub const FISH_PROVIDER: &str = "fishaudio";
 /// 首版默认 TTS 模型（SenseAudio）。
 pub const DEFAULT_MODEL: &str = "sensenova-tts-2.0";
+/// Fish Audio 默认模型。
+///
+/// `s3-pro-free` 与 `s3-pro` 是同一个模型，差别只在计费与公平使用限制；免费档没有
+/// 充值也能真的跑通一次，因此它才是默认值。`s3-pro-free` 不支持 `latency=low`，
+/// 所以适配器索性不发 `latency`。
+pub const DEFAULT_MODEL_FISH: &str = "s3-pro-free";
 /// ADR 0007 规定的 SenseAudio 默认音色。
 pub const DEFAULT_VOICE_ID: &str = "male_0004_a";
+/// Fish Audio 默认音色：官方文档里的公开音色（Energetic Male）。
+///
+/// Fish Audio 没有「系统音色」目录：目录里只有账号自己的克隆模型与公共音色库。
+/// 这个 ID 只是一个起点，使用前仍要经过当前 Voice Catalog 验证。
+pub const DEFAULT_VOICE_ID_FISH: &str = "9a9cf47702da476aa4629e2506d4a857";
 /// 默认 API Key 环境变量名；配置文件只保存这个名字，永远不保存密钥本身。
 pub const DEFAULT_API_KEY_ENV: &str = "SENSEAUDIO_API_KEY";
 /// MiniMax 按量计费 API Key（API 积分）的默认环境变量名。
 pub const DEFAULT_API_KEY_ENV_MINIMAX: &str = "MINIMAX_API_KEY";
 /// MiniMax 订阅 Key 的默认环境变量名。
 pub const DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION: &str = "MINIMAX_SUBSCRIPTION_KEY";
+/// Fish Audio API Key 的默认环境变量名。
+pub const DEFAULT_API_KEY_ENV_FISH: &str = "FISH_API_KEY";
 
 /// `speed` 的合法范围（百分之一单位）。
 pub const SPEED_MIN_X100: i32 = 50;
@@ -45,6 +60,8 @@ pub const AUDIO_SAMPLE_RATE: u32 = 32_000;
 pub const AUDIO_BITRATE: u32 = 128_000;
 /// 见 [`AUDIO_FORMAT`]。
 pub const AUDIO_CHANNEL: u32 = 2;
+/// 单声道；Fish Audio 的 MP3 固定为单声道。
+pub const AUDIO_CHANNEL_MONO: u32 = 1;
 
 /// 百分之一单位的精确数值。
 ///
@@ -116,8 +133,10 @@ pub enum ProfileErrorReason {
     UnsupportedCredential,
     /// 不是受支持的凭证种类。
     InvalidCredential,
-    /// 存储的音频规格不是首版固定规格。
+    /// 存储的音频规格不是该渠道的固定规格。
     UnsupportedAudioSetting,
+    /// 该 provider 没有这个参数（Fish Audio 没有声调）。
+    UnsupportedParameter,
     /// 磁盘上的配置不是可解析的 Voice Profile。
     StoredConfigInvalid,
 }
@@ -137,6 +156,7 @@ impl ProfileErrorReason {
             Self::UnsupportedCredential => "unsupported_credential",
             Self::InvalidCredential => "invalid_credential",
             Self::UnsupportedAudioSetting => "unsupported_audio_setting",
+            Self::UnsupportedParameter => "unsupported_parameter",
             Self::StoredConfigInvalid => "stored_config_invalid",
         }
     }
@@ -230,7 +250,10 @@ impl ProfileError {
                 "credential must be one of: api_points, subscription".to_string()
             }
             ProfileErrorReason::UnsupportedAudioSetting => format!(
-                "stored audio settings are not supported by this version; expected {AUDIO_FORMAT}/{AUDIO_SAMPLE_RATE}Hz/{AUDIO_BITRATE}bps/{AUDIO_CHANNEL} channels"
+                "stored audio settings are not supported by this provider; expected {AUDIO_FORMAT}/{AUDIO_SAMPLE_RATE}Hz/{AUDIO_BITRATE}bps and the provider's channel count"
+            ),
+            ProfileErrorReason::UnsupportedParameter => format!(
+                "{field} is not supported by the selected speech provider{got}; pass --{field} 0 to clear it"
             ),
             ProfileErrorReason::StoredConfigInvalid => {
                 "the stored speech configuration is not a valid Voice Profile".to_string()
@@ -495,13 +518,29 @@ pub struct AudioSettings {
 }
 
 impl AudioSettings {
-    /// 首版唯一允许的规格。
+    /// 首版唯一允许的规格：SenseAudio 与 MiniMax 都返回立体声。
     pub fn v1() -> Self {
         Self {
             format: AUDIO_FORMAT.to_string(),
             sample_rate: AUDIO_SAMPLE_RATE,
             bitrate: AUDIO_BITRATE,
             channel: AUDIO_CHANNEL,
+        }
+    }
+
+    /// 某个渠道的固定音频规格。
+    ///
+    /// 规格不是全局常量：Fish Audio 的 MP3 只出单声道（文档写死 "mono"），而
+    /// `validate_audio` 会逐字段比对供应商真实产出的帧头。把立体声留给 Fish，
+    /// 每次生成都会以 `SPEECH_AUDIO_INVALID` 失败，而请求本身是成功的——
+    /// 既计了费，又拿不到音频。
+    pub fn for_provider(provider: SpeechProvider) -> Self {
+        match provider {
+            SpeechProvider::SenseAudio | SpeechProvider::MiniMax => Self::v1(),
+            SpeechProvider::FishAudio => Self {
+                channel: AUDIO_CHANNEL_MONO,
+                ..Self::v1()
+            },
         }
     }
 }
@@ -552,13 +591,13 @@ impl VoiceProfile {
     /// 本地结构、范围与固定音频规格校验。不访问网络，也不读写磁盘。
     pub fn validate(&self) -> ProfileResult<()> {
         // 未知 provider 在这里就被拒：产品层不能拿一个无法分发的渠道名去调供应商。
-        if SpeechProvider::parse(&self.provider).is_none() {
+        let Some(provider) = SpeechProvider::parse(&self.provider) else {
             return Err(ProfileError::new(
                 Some("provider"),
                 ProfileErrorReason::UnsupportedProvider,
                 Some(&self.provider),
             ));
-        }
+        };
         parse_exact_string(&self.model, "model")?;
         parse_exact_string(&self.voice_id, "voice_id")?;
 
@@ -589,7 +628,16 @@ impl VoiceProfile {
                 Some(&self.pitch.to_string()),
             ));
         }
-        if self.audio != AudioSettings::v1() {
+        // 渠道没有这个参数时，profile 不能声称一个供应商做不到的值：同一个 profile
+        // 在两个渠道上会给出不同的声音，而用户看不到任何区别。
+        if !provider.supports_pitch() && self.pitch != 0 {
+            return Err(ProfileError::new(
+                Some("pitch"),
+                ProfileErrorReason::UnsupportedParameter,
+                Some(&self.pitch.to_string()),
+            ));
+        }
+        if self.audio != AudioSettings::for_provider(provider) {
             return Err(ProfileError::new(
                 Some("audio"),
                 ProfileErrorReason::UnsupportedAudioSetting,
@@ -730,6 +778,11 @@ fn resolve_profile_with_options(
         None => current.pitch,
     };
 
+    // 音频规格跟着渠道走：换到单声道的渠道时必须同时换规格，否则本地校验
+    // 会在每一次生成后判定供应商产出的音频「不合规」。
+    let audio = SpeechProvider::parse(&provider)
+        .map(AudioSettings::for_provider)
+        .unwrap_or_else(AudioSettings::v1);
     let resolved = VoiceProfile {
         provider,
         model,
@@ -739,7 +792,7 @@ fn resolve_profile_with_options(
         speed,
         volume,
         pitch,
-        audio: AudioSettings::v1(),
+        audio,
         verification: ProfileVerification::unverified(),
     };
     resolved.validate()?;
@@ -1263,10 +1316,59 @@ mod multi_provider_tests {
             let mut profile = VoiceProfile::default();
             profile.provider = provider.as_str().to_string();
             profile.model = provider.default_model().to_string();
+            profile.voice_id = provider.default_voice_id().to_string();
+            // 音频规格是渠道属性：Fish Audio 只出单声道。
+            profile.audio = AudioSettings::for_provider(*provider);
             profile
                 .validate()
                 .unwrap_or_else(|error| panic!("{provider} rejected: {}", error.message()));
         }
+    }
+
+    #[test]
+    fn a_provider_that_cannot_do_pitch_refuses_a_non_zero_pitch() {
+        // Fish Audio 的 TTS 合同没有 pitch：profile 不能声称一个供应商做不到的值。
+        let mut profile = VoiceProfile::default();
+        profile.provider = FISH_PROVIDER.to_string();
+        profile.model = DEFAULT_MODEL_FISH.to_string();
+        profile.voice_id = DEFAULT_VOICE_ID_FISH.to_string();
+        profile.audio = AudioSettings::for_provider(SpeechProvider::FishAudio);
+        profile.pitch = 3;
+
+        let error = profile.validate().expect_err("fishaudio has no pitch");
+        assert_eq!(error.field, Some("pitch"));
+        assert_eq!(error.reason, ProfileErrorReason::UnsupportedParameter);
+
+        profile.pitch = 0;
+        profile.validate().expect("pitch 0 is always allowed");
+    }
+
+    #[test]
+    fn switching_channels_swaps_the_audio_specification() {
+        let current = VoiceProfile::default();
+        let draft = ProfileDraft {
+            provider: Some(FISH_PROVIDER.to_string()),
+            voice_id: Some(DEFAULT_VOICE_ID_FISH.to_string()),
+            ..ProfileDraft::default()
+        };
+
+        let resolved = resolve_profile(&current, &draft).expect("switch to fishaudio");
+        assert_eq!(resolved.provider, FISH_PROVIDER);
+        assert_eq!(resolved.model, DEFAULT_MODEL_FISH);
+        assert_eq!(
+            resolved.audio.channel, AUDIO_CHANNEL_MONO,
+            "a mono-only channel must not keep the stereo specification"
+        );
+        assert_eq!(resolved.audio.sample_rate, AUDIO_SAMPLE_RATE);
+
+        // 切回去也要跟着换回来。
+        let draft = ProfileDraft {
+            provider: Some(SENSEAUDIO_PROVIDER.to_string()),
+            voice_id: Some(DEFAULT_VOICE_ID.to_string()),
+            ..ProfileDraft::default()
+        };
+        let back = resolve_profile(&resolved, &draft).expect("switch back");
+        assert_eq!(back.audio, AudioSettings::v1());
     }
 
     #[test]
