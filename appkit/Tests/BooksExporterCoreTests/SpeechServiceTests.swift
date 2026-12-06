@@ -98,6 +98,53 @@ final class SpeechServiceTests: XCTestCase {
     }
     """
 
+    /// The same profile after the user switched to MiniMax's subscription wallet.
+    ///
+    /// Kept next to `profileJSON` because the only difference that matters to
+    /// the resolver is `api_key_env`, and a test that changes the channel has
+    /// to change exactly that.
+    private static let miniMaxSubscriptionProfileJSON = """
+    {
+      "schema_version": 1,
+      "receipt": {
+        "operation": "profile_show",
+        "profile": {
+          "provider": "minimax",
+          "model": "speech-2.8-hd",
+          "voice_id": "male-qn-qingse",
+          "emotion_label": null,
+          "style_label": null,
+          "speed": 1.0,
+          "volume": 1.0,
+          "pitch": 0,
+          "verification_status": "unverified",
+          "verified_at": null,
+          "audio": { "format": "mp3", "sample_rate": 32000, "bitrate": 128000, "channel": 2 }
+        },
+        "api_key_env": "MINIMAX_SUBSCRIPTION_KEY",
+        "credential": "subscription",
+        "config_path": "/Users/x/Library/Application Support/books-exporter/speech/config.json",
+        "warnings": []
+      }
+    }
+    """
+
+
+    /// `speech voice` 的机器响应。`voice_id` 只在 add/remove 上出现。
+    private static let customVoiceJSON = """
+    {
+      "schema_version": 1,
+      "receipt": {
+        "operation": "voice_add",
+        "provider": "fishaudio",
+        "voices": [
+          { "voice_id": "fish-library-extra", "voice_name": "我的旁白" }
+        ],
+        "voice_id": "fish-library-extra"
+      }
+    }
+    """
+
     private static let generateCacheHitJSON = """
     {
       "schema_version": 1,
@@ -168,6 +215,26 @@ final class SpeechServiceTests: XCTestCase {
             calls.append((arguments, environment))
             lock.unlock()
             return result(arguments, environment)
+        }
+    }
+
+    /// Serves one profile document per call.
+    ///
+    /// The stored configuration can change while the app runs -- the settings
+    /// window switches channel -- so a test needs the profile *document* to
+    /// change between two calls, not just the response.
+    private final class ProfileSequence: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining: [String]
+
+        init(_ documents: [String]) {
+            remaining = documents
+        }
+
+        func next() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return remaining.isEmpty ? "" : remaining.removeFirst()
         }
     }
 
@@ -276,6 +343,118 @@ final class SpeechServiceTests: XCTestCase {
             try recorder.call(containing: "profile").arguments,
             ["speech", "profile", "show", "--json"]
         )
+    }
+
+    func testTheKeyVariableIsRereadAfterTheChannelChanges() async throws {
+        // 切换渠道会把 profile 的 `api_key_env` 改掉。缓存住旧名字，就会把上一家
+        // 的密钥发给新渠道：401 会指向用户刚刚填对的那个变量名，反而更难查。
+        let keychain = InMemoryKeychainStore()
+        try keychain.setSecret("senseaudio-value", forKey: "SENSEAUDIO_API_KEY")
+        try keychain.setSecret("minimax-value", forKey: "MINIMAX_SUBSCRIPTION_KEY")
+
+        let profiles = ProfileSequence([Self.profileJSON, Self.miniMaxSubscriptionProfileJSON])
+        let client = RustCLIClient(
+            executableURL: URL(fileURLWithPath: "/tmp/apple-books-exporter"),
+            runner: { _, _, _ in .success(profiles.next()) }
+        )
+        let resolver = SpeechCredentialResolver(client: client, keychain: keychain)
+
+        let beforeSwitch = try await resolver.environment()
+        XCTAssertEqual(beforeSwitch?["SENSEAUDIO_API_KEY"], "senseaudio-value")
+
+        let afterSwitch = try await resolver.environment()
+        XCTAssertEqual(afterSwitch?["MINIMAX_SUBSCRIPTION_KEY"], "minimax-value")
+        XCTAssertNil(
+            afterSwitch?["SENSEAUDIO_API_KEY"],
+            "the previous channel's secret must not be handed to the new one"
+        )
+    }
+
+    func testBrowsingAMiniMaxWalletNamesTheCredentialKind() async throws {
+        // 订阅 Key 与按量 Key 存在不同环境变量里，而 `--provider` 只覆盖渠道、
+        // 默认按按量计费取密钥名。不带上计费方式，订阅 Key 会被当成按量 Key。
+        let recorder = always(.success(Self.voicesJSON))
+        let (service, _) = makeKeyedService(recorder)
+
+        _ = try await service.voices(
+            provider: .miniMax,
+            credential: .subscription,
+            environment: ["MINIMAX_SUBSCRIPTION_KEY": "subscription-value"]
+        )
+
+        let call = try recorder.call(containing: "voices")
+        XCTAssertTrue(call.arguments.contains("--provider"))
+        XCTAssertTrue(call.arguments.contains("minimax"))
+        XCTAssertEqual(call.arguments.suffix(2), ["--credential", "subscription"])
+        XCTAssertEqual(call.environment?["MINIMAX_SUBSCRIPTION_KEY"], "subscription-value")
+    }
+
+    func testBrowsingSenseAudioDoesNotSendACredentialKind() async throws {
+        // SenseAudio 只有一个钱包，CLI 会显式拒绝任何 `--credential`：发过去
+        // 就会把一个能用的渠道变成一个报 unsupported_credential 的失败。
+        let recorder = always(.success(Self.voicesJSON))
+        let (service, _) = makeKeyedService(recorder)
+
+        _ = try await service.voices(provider: .senseAudio, credential: .apiPoints)
+
+        let call = try recorder.call(containing: "voices")
+        XCTAssertFalse(call.arguments.contains("--credential"))
+    }
+
+
+    // MARK: - 自定义音色
+
+    func testAddingACustomVoiceUsesTheTargetChannelsKey() async throws {
+        // 给一个还没切过去的渠道加音色时，密钥必须是那个渠道的，而不是当前配置
+        // 那一个的：否则 SenseAudio 的 key 会被发去 Fish Audio。
+        let recorder = always(.success(Self.customVoiceJSON))
+        let (service, _) = makeKeyedService(recorder)
+
+        let receipt = try await service.addCustomVoice(
+            provider: .fishAudio,
+            voiceID: "fish-library-extra",
+            name: "我的旁白",
+            environment: ["FISH_API_KEY": "fish-value"]
+        )
+
+        XCTAssertEqual(receipt.provider, "fishaudio")
+        XCTAssertEqual(receipt.voiceID, "fish-library-extra")
+        XCTAssertEqual(receipt.voices.first?.voiceName, "我的旁白")
+
+        let call = try recorder.call(containing: "voice")
+        XCTAssertEqual(
+            Array(call.arguments.prefix(5)),
+            ["speech", "voice", "add", "fish-library-extra", "--json"]
+        )
+        XCTAssertTrue(call.arguments.contains("fishaudio"))
+        XCTAssertEqual(call.arguments.suffix(2), ["--name", "我的旁白"])
+        XCTAssertEqual(call.environment, ["FISH_API_KEY": "fish-value"])
+        XCTAssertFalse(call.arguments.contains { $0.contains("fish-value") })
+    }
+
+    func testAddingACustomVoiceOmitsAnEmptyName() async throws {
+        let recorder = always(.success(Self.customVoiceJSON))
+        let (service, _) = makeKeyedService(recorder)
+
+        _ = try await service.addCustomVoice(
+            provider: .fishAudio,
+            voiceID: "fish-library-extra",
+            name: "   ",
+            environment: nil
+        )
+
+        XCTAssertFalse(try recorder.call(containing: "voice").arguments.contains("--name"))
+    }
+
+    func testListingAndRemovingCustomVoicesNeedsNoCredential() async throws {
+        let recorder = always(.success(Self.customVoiceJSON))
+        let (service, _) = makeKeyedService(recorder)
+
+        _ = try await service.customVoices(provider: .fishAudio)
+        XCTAssertNil(try recorder.call(containing: "list").environment)
+
+        _ = try await service.removeCustomVoice(provider: .fishAudio, voiceID: "fish-library-extra")
+        XCTAssertNil(try recorder.call(containing: "remove").environment)
     }
 
     // MARK: - Billed-operation accounting

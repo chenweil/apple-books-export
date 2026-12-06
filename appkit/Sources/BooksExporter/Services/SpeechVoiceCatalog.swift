@@ -97,20 +97,24 @@ struct SpeechVoiceGroup: Equatable, Identifiable {
 }
 
 enum SpeechVoiceCatalogBuilder {
-    /// Which providers this app presents.
+    /// Builds the two-level picker from a catalog receipt.
     ///
-    /// Not a list to choose from: ADR 0007 names SenseAudio as the first
-    /// provider rather than the only one forever, and the UI states the one it
-    /// has been exercised against instead of implying the others are one click
-    /// away. Entries from any other provider are dropped rather than shown
-    /// greyed, because the app has never verified a call through them.
-    static let presentedProvider = "senseaudio"
-
+    /// The filter keeps the catalog to **its own** provider, not to a
+    /// hardcoded one. `speech voices` returns exactly one provider's catalog,
+    /// so this is a mixing guard rather than a choice of who may be presented:
+    /// a receipt that somehow carries another provider's rows must not appear
+    /// under the wrong channel.
+    ///
+    /// It used to be the literal `"senseaudio"`, from when that was the only
+    /// provider. Once MiniMax became selectable the panel silently emptied
+    /// itself -- all rows were dropped, both pickers came up blank and 生成
+    /// stayed disabled with no message anywhere, while the same catalog showed
+    /// up fine in Settings, which never goes through this builder.
     static func build(
         from receipt: VoiceCatalogReceipt,
         unavailableReason: String? = nil
     ) -> SpeechVoiceCatalog {
-        let usable = receipt.voices.filter { $0.provider == presentedProvider }
+        let usable = receipt.voices.filter { $0.provider == receipt.provider }
 
         // Group order follows first appearance, so a voice the provider lists
         // first stays first.

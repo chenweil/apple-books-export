@@ -238,6 +238,42 @@ struct VoiceCatalogVoice: Decodable, Equatable, Identifiable {
     }
 }
 
+// MARK: - Custom voices
+
+/// `speech voice` 的机器响应。
+struct CustomVoiceResponse: Decodable {
+    let receipt: CustomVoiceReceipt
+}
+
+struct CustomVoiceReceipt: Decodable, Equatable {
+    let operation: String
+    let provider: String
+    let voices: [CustomVoice]
+    let voiceID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case operation
+        case provider
+        case voices
+        case voiceID = "voice_id"
+    }
+}
+
+/// 本机保存的一条自定义音色。
+struct CustomVoice: Decodable, Equatable, Identifiable {
+    let voiceID: String
+    let voiceName: String
+    let createdTime: String?
+
+    var id: String { voiceID }
+
+    enum CodingKeys: String, CodingKey {
+        case voiceID = "voice_id"
+        case voiceName = "voice_name"
+        case createdTime = "created_time"
+    }
+}
+
 // MARK: - Voice profile
 
 struct SpeechProfileResponse: Decodable {

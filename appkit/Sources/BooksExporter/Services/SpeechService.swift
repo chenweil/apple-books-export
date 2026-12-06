@@ -15,7 +15,6 @@ import Foundation
 actor SpeechCredentialResolver {
     private let client: RustCLIClient
     private let keychain: KeychainStoring
-    private var cachedEnvironmentName: String?
 
     /// Used only when the CLI has not yet told us the variable name. A wrong
     /// guess produces a `SPEECH_AUTH_FAILED` naming the right variable, so the
@@ -71,17 +70,17 @@ actor SpeechCredentialResolver {
     }
 
     /// The name of the environment variable the CLI will read.
+    ///
+    /// Read fresh on every call instead of cached. The profile changes while
+    /// the app runs -- the settings window switches channel and wallet -- and a
+    /// cached name would keep handing the previous channel's secret to the new
+    /// one, producing a 401 that names the variable the user just filled in
+    /// correctly. `profile show` is a local read, never a network call.
     func environmentName() async throws -> String {
-        if let cached = cachedEnvironmentName {
-            return cached
-        }
-
         // `profile show` never needs a credential, so this works on a fresh
         // install and is the only way to learn the real name.
         let response = try await SpeechService(client: client).profile()
-        let name = response.receipt.apiKeyEnv ?? Self.defaultEnvironmentName
-        cachedEnvironmentName = name
-        return name
+        return response.receipt.apiKeyEnv ?? Self.defaultEnvironmentName
     }
 
     /// The environment to launch speech commands with, or nil when no key is
@@ -262,6 +261,13 @@ struct SpeechService {
         }
         if let provider {
             arguments.append(contentsOf: ["--provider", provider.identifier])
+            // 订阅 Key 与按量 Key 存在不同的环境变量里，而 `--provider` 只覆盖渠道、
+            // 默认按按量计费取密钥名。不带计费方式，订阅 Key 会被当成按量 Key 发出去，
+            // 得到一个指向正确变量名的 401。SenseAudio 只有一个钱包，CLI 会显式拒绝
+            // 任何 `--credential`，所以只在支持凭证选择的渠道上追加。
+            if let credential, provider.supportsCredentialSelection {
+                arguments.append(contentsOf: ["--credential", credential.rawValue])
+            }
         }
         // Browsing another channel must use that channel's key, never the
         // configured one: sending SENSEAUDIO_API_KEY to a different provider
@@ -280,6 +286,57 @@ struct SpeechService {
         )
     }
 
+    /// 本机自定义音色列表。不联网，也不创建文件。
+    func customVoices(provider: SpeechProviderOption) async throws -> CustomVoiceReceipt {
+        try await receipt(
+            CustomVoiceResponse.self,
+            arguments: [
+                "speech", "voice", "list", "--json",
+                "--provider", provider.identifier,
+            ],
+            credentialed: false
+        ).receipt
+    }
+
+    /// 按 ID 加入一个自定义音色。渠道会先核实这个 ID 真的存在且可以合成。
+    func addCustomVoice(
+        provider: SpeechProviderOption,
+        voiceID: String,
+        name: String?,
+        environment: [String: String]?
+    ) async throws -> CustomVoiceReceipt {
+        var arguments = [
+            "speech", "voice", "add", voiceID, "--json",
+            "--provider", provider.identifier,
+        ]
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            arguments.append(contentsOf: ["--name", name])
+        }
+        // The key is the one for the *target* channel, not for whichever channel is
+        // currently configured: adding a voice to a channel you are still setting up
+        // must not read the other channel's secret.
+        return try await receipt(
+            CustomVoiceResponse.self,
+            arguments: arguments,
+            environment: environment
+        ).receipt
+    }
+
+    /// 移除一个自定义音色。幂等，不联网。
+    func removeCustomVoice(
+        provider: SpeechProviderOption,
+        voiceID: String
+    ) async throws -> CustomVoiceReceipt {
+        try await receipt(
+            CustomVoiceResponse.self,
+            arguments: [
+                "speech", "voice", "remove", voiceID, "--json",
+                "--provider", provider.identifier,
+            ],
+            credentialed: false
+        ).receipt
+    }
+
     /// Commits a channel, credential and voice selection.
     ///
     /// The voice is mandatory because the CLI will not accept a profile whose
@@ -291,7 +348,8 @@ struct SpeechService {
         provider: SpeechProviderOption,
         credential: SpeechProviderOption.Credential,
         voiceID: String,
-        apiKeyEnv: String? = nil
+        apiKeyEnv: String? = nil,
+        pitch: Int? = nil
     ) async throws -> SpeechProfileResponse {
         var arguments = [
             "speech", "profile", "set", "--json",
@@ -300,6 +358,9 @@ struct SpeechService {
         ]
         if provider.supportsCredentialSelection {
             arguments.append(contentsOf: ["--credential", credential.rawValue])
+        }
+        if let pitch {
+            arguments.append(contentsOf: ["--pitch", String(pitch)])
         }
         if let apiKeyEnv {
             arguments.append(contentsOf: ["--api-key-env", apiKeyEnv])

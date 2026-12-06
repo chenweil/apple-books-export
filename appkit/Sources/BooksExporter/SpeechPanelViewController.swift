@@ -539,6 +539,15 @@ final class SpeechPanelViewController: NSViewController {
         speedSlider.doubleValue = profile.speed
         volumeSlider.doubleValue = profile.volume
         pitchSlider.doubleValue = Double(profile.pitch)
+        // 有的渠道根本没有声调参数（Fish Audio）。滑杆不能看起来能用却什么都不做：
+        // 用户拖到一个值，生成出来的音频和 0 完全一样，而账单是真的。
+        let provider = SpeechProviderOption.named(profile.provider)
+        let supportsPitch = provider?.supportsPitch ?? true
+        pitchSlider.isEnabled = supportsPitch
+        pitchValue.textColor = supportsPitch ? .labelColor : .disabledControlTextColor
+        pitchSlider.toolTip = supportsPitch
+            ? nil
+            : "\(provider?.displayName ?? profile.provider) 没有声调控制"
         reloadPreview()
     }
 
@@ -868,6 +877,25 @@ final class SpeechPanelViewController: NSViewController {
     /// chose" behaviour -- the thing that makes a manual choice stick for next
     /// time -- would be unreachable from any check.
     func performExport(clipID: String, to directoryURL: URL) {
+        // 一个导出目录只能属于一本书：`assets/audio/manifest.json` 里记着 asset_id，
+        // CLI 会拒绝覆盖另一本书的。先在这里说清楚，否则用户拿到的是一句机器错误，
+        // 里面只有两个十六进制串。
+        if let other = manifestAssetID(in: directoryURL), other != book.id {
+            guard let window = view.window else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "这个目录已经是另一本书的导出目录"
+            alert.informativeText = """
+            \(directoryURL.path)/assets/audio/ 里已经有 Speech Export Manifest，\
+            属于 asset \(other)，不是这本书的 \(book.id)。
+
+            一份导出目录只能属于一本书，所以这次导出会被拒绝。\
+            请选本书自己的导出目录——也就是本书 Markdown 所在的那一层。
+            """
+            alert.addButton(withTitle: "返回")
+            alert.beginSheetModal(for: window)
+            return
+        }
         guard !containsExportedMarkdown(directoryURL) else {
             runExport(clipID: clipID, to: directoryURL)
             return
@@ -888,6 +916,23 @@ final class SpeechPanelViewController: NSViewController {
             guard response == .alertSecondButtonReturn else { return }
             self?.runExport(clipID: clipID, to: directoryURL)
         }
+    }
+
+    /// 目录里已有的 Speech Export Manifest 属于哪本书。
+    ///
+    /// 缺失、不可读或不是预期形状时返回 nil：这种情况下让 CLI 自己去判断，
+    /// 而不是在这里猜一个可能错的身份。
+    func manifestAssetID(in directoryURL: URL) -> String? {
+        let path = directoryURL
+            .appendingPathComponent("assets/audio", isDirectory: true)
+            .appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: path),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let assetID = object["asset_id"] as? String,
+              !assetID.isEmpty else {
+            return nil
+        }
+        return assetID
     }
 
     /// Whether the directory already holds a book's Markdown. An unreadable or

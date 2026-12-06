@@ -27,12 +27,16 @@ final class SpeechVoiceCatalogTests: XCTestCase {
         )
     }
 
-    private func receipt(_ voices: [VoiceCatalogVoice], stale: Bool = false) -> VoiceCatalogReceipt {
+    private func receipt(
+        _ voices: [VoiceCatalogVoice],
+        stale: Bool = false,
+        provider: String = "senseaudio"
+    ) -> VoiceCatalogReceipt {
         // Decoding through the real DTO keeps this from drifting away from the
         // contract: a fixture built by hand could assert behaviour the actual
         // wire format does not support.
         let json = """
-        {"schema_version":1,"receipt":{"operation":"voices","provider":"senseaudio",
+        {"schema_version":1,"receipt":{"operation":"voices","provider":"\(provider)",
          "fetched_at":"2026-09-30T07:38:38+00:00","stale":\(stale),
          "voices":[\(voices.map(Self.encode).joined(separator: ","))],"warnings":[]}}
         """
@@ -106,15 +110,26 @@ final class SpeechVoiceCatalogTests: XCTestCase {
     // MARK: - Only the exercised provider is presented
 
     func testVoicesFromAnotherProviderAreNotOffered() {
-        // ADR 0007 makes SenseAudio the first provider, not a choice among
-        // verified ones. A row for an unexercised provider would claim a path
-        // the app has never taken.
+        // 目录只描述它自己那一家：`speech voices` 每次只返回一个 provider 的音色。
+        // 混进来的别家条目不能挂在当前渠道下面。
         let catalog = SpeechVoiceCatalogBuilder.build(from: receipt([
             voice("a1", name: "SenseAudio 音色", provider: "senseaudio"),
             voice("b1", name: "别家音色", provider: "someone-else"),
         ]))
 
         XCTAssertEqual(catalog.groups.map(\.name), ["SenseAudio 音色"])
+    }
+
+    func testAMiniMaxCatalogIsPresentedUnderItsOwnChannel() {
+        // 写死 senseaudio 时，切到 MiniMax 后这里的每一行都被丢掉，面板的两个下拉框
+        // 全空、生成按钮一直灰着，而设置页用同一份目录却能列出来。
+        let catalog = SpeechVoiceCatalogBuilder.build(from: receipt([
+            voice("male-qn-qingse", name: "青年青涩音色", provider: "minimax"),
+        ], provider: "minimax"))
+
+        XCTAssertEqual(catalog.groups.map(\.name), ["青年青涩音色"])
+        XCTAssertEqual(catalog.groups[0].variants[0].voiceID, "male-qn-qingse")
+        XCTAssertTrue(catalog.groups[0].isUsable)
     }
 
     // MARK: - Unavailable stays unavailable

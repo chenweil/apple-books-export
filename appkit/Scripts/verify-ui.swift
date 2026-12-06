@@ -156,8 +156,11 @@ enum VerifyLayout {
             return
         }
         let providerTitles = (providerPopup.menu?.items ?? []).map(\.title)
-        check("渠道列表同时提供 SenseAudio 与 MiniMax",
-              providerTitles.contains("SenseAudio") && providerTitles.contains("MiniMax"),
+        // 三个渠道都必须出现在同一个下拉框里：漏掉一家等于那家配不了。
+        check("渠道列表同时提供 SenseAudio、MiniMax 与 Fish Audio",
+              providerTitles.contains("SenseAudio")
+                && providerTitles.contains("MiniMax")
+                && providerTitles.contains("Fish Audio"),
               providerTitles.joined(separator: "、"))
 
         guard let credentialPopup = view(named: "settings.speech-credential", in: controller.view) as? NSPopUpButton else {
@@ -193,6 +196,24 @@ enum VerifyLayout {
             return
         }
         check("音色选择与应用按钮存在", true, "settings.speech-voice / settings.speech-apply")
+
+        // 自定义音色：用户手填 ID + 名字，再手动维护。目录只能拉一页，平台上的
+        // 其它音色靠这个入口。
+        guard view(named: "settings.speech-custom-id", in: controller.view) != nil,
+              view(named: "settings.speech-custom-name", in: controller.view) != nil,
+              view(named: "settings.speech-custom-add", in: controller.view) != nil,
+              view(named: "settings.speech-custom-remove", in: controller.view) != nil else {
+            check("设置页可以手动加入音色 ID", false, "缺少 settings.speech-custom-*")
+            return
+        }
+        check("自定义音色控件齐全", true, "id + name + add + remove")
+        check("只有能核实单个 ID 的渠道才接受手填音色",
+              SpeechProviderOption.fishAudio.supportsVoiceLookup
+                && !SpeechProviderOption.senseAudio.supportsVoiceLookup
+                && !SpeechProviderOption.miniMax.supportsVoiceLookup,
+              "fish=\(SpeechProviderOption.fishAudio.supportsVoiceLookup) "
+                + "sense=\(SpeechProviderOption.senseAudio.supportsVoiceLookup) "
+                + "minimax=\(SpeechProviderOption.miniMax.supportsVoiceLookup)")
 
         guard view(named: "settings.speech-verify", in: controller.view) != nil else {
             check("设置页有凭据验证按钮", false, "找不到 settings.speech-verify")
@@ -1132,6 +1153,34 @@ enum VerifyLayout {
                   store.exportRoot(forAssetID: book.id)?.path == chosen.path,
                   "stored=\(store.exportRoot(forAssetID: book.id)?.path ?? "nil") "
                       + "expected=\(chosen.path)")
+        }
+
+        // 6. 已经属于另一本书的目录不会被写入。
+        //    没有这层拦截，用户拿到的是一句机器错误：里面只有两个十六进制串。
+        do {
+            let taken = scratch.appendingPathComponent("another-book")
+            try? FileManager.default.createDirectory(
+                at: taken.appendingPathComponent("assets/audio"),
+                withIntermediateDirectories: true)
+            try? Data(#"{"schema_version":1,"asset_id":"someone-else"}"#.utf8).write(
+                to: taken.appendingPathComponent("assets/audio/manifest.json"))
+
+            let recorder = CallRecorder()
+            let panel = panelCapturing(recorder)
+            _ = panel.view
+
+            check("能读出目录已属于哪本书",
+                  panel.manifestAssetID(in: taken) == "someone-else",
+                  "id=\(panel.manifestAssetID(in: taken) ?? "nil")")
+            check("没有 manifest 的目录读作未知",
+                  panel.manifestAssetID(in: emptyDir) == nil,
+                  "an empty directory must not claim an owner")
+
+            recorder.reset()
+            panel.performExport(clipID: SpeechPanelFixtures.clipID, to: taken)
+            check("属于另一本书的目录不会被写入",
+                  !recorder.calls.contains { $0.contains("export") },
+                  "calls=\(recorder.calls)")
         }
     }
 
