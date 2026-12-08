@@ -28,6 +28,14 @@ The key a Speech Provider request authenticates with. Within one provider it may
 
 The exact highlighted passage or personal note chosen for a Speech Clip after line-ending and boundary-whitespace normalization. It remains ordinary content rather than provider control markup and is not automatically edited, translated, summarized, or paraphrased.
 
+## Delivery Cue
+
+A product-made instruction attached to one position in a Speech Text to change how that passage is delivered. A Delivery Cue is not part of the Speech Text: the reader adds, edits, and removes cues independently of the Annotation content, and the content itself is never rewritten to express them.
+
+## Rendered Speech Text
+
+The text actually sent to a Speech Provider: the Speech Text with its Delivery Cues rendered in that provider's control syntax. Anything in the Speech Text that could read as control syntax is neutralized before rendering, so only cues the product placed can take effect.
+
 ## Voice Catalog
 
 The selected Speech Provider's current set of available voices and their supported emotion or style labels. A Voice Catalog constrains Voice Profiles for that provider; it is not a cross-provider vocabulary.
