@@ -7,11 +7,16 @@ final class SettingsViewController: NSViewController {
     private let credentialResolver: SpeechCredentialResolver?
 
     private let apiKeyField = NSSecureTextField(frame: .zero)
+    private let apiKeyHintLabel = NSTextField(labelWithString: "")
     private let speechStatusLabel = NSTextField(labelWithString: "")
     private let verifyButton = NSButton(frame: .zero)
     private let providerPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let credentialPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let voicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let customVoiceField = NSTextField(frame: .zero)
+    private let customNameField = NSTextField(frame: .zero)
+    private let customAddButton = NSButton(frame: .zero)
+    private let customRemoveButton = NSButton(frame: .zero)
     private let applyButton = NSButton(frame: .zero)
 
     /// What the pickers currently show. Kept apart from what is *committed*:
@@ -153,6 +158,13 @@ final class SettingsViewController: NSViewController {
         keyRow.alignment = .centerY
         keyRow.spacing = 12
 
+        // 渠道与计费方式共同决定钥匙串条目的名字。把它写出来，是因为「给 MiniMax 填了
+        // key，却存进 SENSEAUDIO_API_KEY」只会表现为一个指向正确变量名的 401。
+        apiKeyHintLabel.textColor = .secondaryLabelColor
+        apiKeyHintLabel.maximumNumberOfLines = 0
+        apiKeyHintLabel.lineBreakMode = .byWordWrapping
+        apiKeyHintLabel.identifier = NSUserInterfaceItemIdentifier("settings.speech-key-hint")
+
         speechStatusLabel.textColor = .secondaryLabelColor
         speechStatusLabel.maximumNumberOfLines = 0
         speechStatusLabel.lineBreakMode = .byWordWrapping
@@ -172,10 +184,52 @@ final class SettingsViewController: NSViewController {
         stack.addArrangedSubview(providerRow)
         stack.addArrangedSubview(credentialRow)
         stack.addArrangedSubview(voiceRow)
+        stack.addArrangedSubview(self.customVoiceRow)
         stack.addArrangedSubview(keyRow)
+        stack.addArrangedSubview(apiKeyHintLabel)
         stack.addArrangedSubview(speechStatusLabel)
         stack.addArrangedSubview(note)
     }
+
+    /// 手动加入目录里没有的音色（ID + 展示名）。
+    ///
+    /// 公共音色库有上千条，而目录只取一页；用户知道 ID 时应该能直接加进来。
+    /// 只有能按 ID 核实音色的渠道才启用这一行。
+    private lazy var customVoiceRow: NSStackView = {
+        customVoiceField.translatesAutoresizingMaskIntoConstraints = false
+        customVoiceField.placeholderString = "音色 ID"
+        customVoiceField.identifier = NSUserInterfaceItemIdentifier("settings.speech-custom-id")
+        customVoiceField.widthAnchor.constraint(equalToConstant: 220).isActive = true
+
+        customNameField.translatesAutoresizingMaskIntoConstraints = false
+        customNameField.placeholderString = "显示名（可选）"
+        customNameField.identifier = NSUserInterfaceItemIdentifier("settings.speech-custom-name")
+        customNameField.widthAnchor.constraint(equalToConstant: 150).isActive = true
+
+        customAddButton.title = "添加"
+        customAddButton.bezelStyle = .rounded
+        customAddButton.target = self
+        customAddButton.action = #selector(addCustomVoice)
+        customAddButton.identifier = NSUserInterfaceItemIdentifier("settings.speech-custom-add")
+
+        customRemoveButton.title = "移除选中"
+        customRemoveButton.bezelStyle = .rounded
+        customRemoveButton.target = self
+        customRemoveButton.action = #selector(removeCustomVoice)
+        customRemoveButton.identifier = NSUserInterfaceItemIdentifier("settings.speech-custom-remove")
+        customRemoveButton.isEnabled = false
+
+        let title = NSTextField(labelWithString: "自定义音色")
+        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [
+            title, customVoiceField, customNameField, customAddButton, customRemoveButton,
+        ])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        return row
+    }()
 
     private func style(popup: NSPopUpButton, identifier: String) {
         popup.translatesAutoresizingMaskIntoConstraints = false
@@ -197,7 +251,12 @@ final class SettingsViewController: NSViewController {
     private func configureCredentialPopup() {
         credentialPopup.removeAllItems()
         for credential in selectedProvider.availableCredentials {
-            let item = NSMenuItem(title: credential.displayName, action: nil, keyEquivalent: "")
+            // 只有 MiniMax 真有两种钱包。其余渠道的唯一凭证不该被叫作「API 积分」：
+            // 那是 MiniMax 的计费名词，放在 SenseAudio/Fish Audio 上是一个不存在的选择。
+            let title = selectedProvider.supportsCredentialSelection
+                ? credential.displayName
+                : "单一 API Key"
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             item.representedObject = credential.rawValue
             credentialPopup.menu?.addItem(item)
         }
@@ -224,6 +283,7 @@ final class SettingsViewController: NSViewController {
             at: provider.availableCredentials.firstIndex(of: selectedCredential) ?? 0
         )
         credentialPopup.isEnabled = provider.supportsCredentialSelection
+        updateCustomVoiceControls()
     }
 
     @objc private func providerChanged() {
@@ -242,6 +302,90 @@ final class SettingsViewController: NSViewController {
 
     @objc private func voiceChanged() {
         updateApplyButtonState()
+        updateCustomVoiceControls()
+    }
+
+    /// 当前选中的是不是本机自定义条目。
+    private var selectedCustomVoiceID: String? {
+        guard let voiceID = selectedVoiceID(),
+              catalogVoices.first(where: { $0.voiceID == voiceID })?.sourceType == "custom"
+        else { return nil }
+        return voiceID
+    }
+
+    /// 自定义音色控件只在能核实 ID 的渠道上可用。
+    private func updateCustomVoiceControls() {
+        let supported = selectedProvider.supportsVoiceLookup
+        for control in [customVoiceField, customNameField, customAddButton] as [NSControl] {
+            control.isEnabled = supported
+        }
+        customRemoveButton.isEnabled = supported && selectedCustomVoiceID != nil
+    }
+
+    @objc private func addCustomVoice() {
+        guard let client = speechClient else { return }
+        let provider = selectedProvider
+        let credential = selectedCredential
+        let voiceID = customVoiceField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !voiceID.isEmpty else {
+            speechStatusLabel.stringValue = "请先填写音色 ID。"
+            return
+        }
+        let name = customNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        customAddButton.isEnabled = false
+        speechStatusLabel.stringValue = "正在核实音色 ID…"
+        Task {
+            defer { customAddButton.isEnabled = selectedProvider.supportsVoiceLookup }
+            do {
+                let environment = try await credentialResolver?.environment(
+                    for: provider,
+                    credential: credential
+                )
+                let receipt = try await SpeechService(client: client).addCustomVoice(
+                    provider: provider,
+                    voiceID: voiceID,
+                    name: name.isEmpty ? nil : name,
+                    environment: environment ?? nil
+                )
+                // CLI 已经把条目并进目录；这里再读一次（命中缓存，不联网）让下拉框跟上。
+                await loadCatalog(for: provider, credential: credential, client: client)
+                populateVoices(selecting: receipt.voiceID ?? voiceID)
+                customVoiceField.stringValue = ""
+                customNameField.stringValue = ""
+                speechStatusLabel.stringValue =
+                    "已加入 \(provider.displayName) 的音色 \(voiceID)。选好后点「应用」。"
+                updateApplyButtonState()
+                updateCustomVoiceControls()
+            } catch let SpeechServiceError.commandFailed(error) {
+                speechStatusLabel.stringValue = error.userFacingDescription
+            } catch {
+                speechStatusLabel.stringValue = error.localizedDescription
+            }
+        }
+    }
+
+    @objc private func removeCustomVoice() {
+        guard let client = speechClient, let voiceID = selectedCustomVoiceID else { return }
+        let provider = selectedProvider
+        let credential = selectedCredential
+        customRemoveButton.isEnabled = false
+        Task {
+            do {
+                _ = try await SpeechService(client: client).removeCustomVoice(
+                    provider: provider,
+                    voiceID: voiceID
+                )
+                await loadCatalog(for: provider, credential: credential, client: client)
+                speechStatusLabel.stringValue = "已移除自定义音色 \(voiceID)。"
+                updateApplyButtonState()
+                updateCustomVoiceControls()
+            } catch let SpeechServiceError.commandFailed(error) {
+                speechStatusLabel.stringValue = error.userFacingDescription
+            } catch {
+                speechStatusLabel.stringValue = error.localizedDescription
+            }
+        }
     }
 
     private func selectedVoiceID() -> String? {
@@ -289,34 +433,56 @@ final class SettingsViewController: NSViewController {
             speechStatusLabel.stringValue = "未找到 Rust 导出器，无法浏览音色。"
             return
         }
+        // 捕获本次查询的渠道与计费方式：目录要联网，期间用户可能又换了一次选择。
+        // 拿旧渠道的结果填新渠道的下拉框，会让「应用」把一个对目标渠道不存在的
+        // 音色发过去，只能换回一句 voice_unavailable。
+        let provider = selectedProvider
+        let credential = selectedCredential
         speechStatusLabel.stringValue = "正在读取音色目录…"
         applyButton.isEnabled = false
 
         Task {
-            do {
-                let environment = try await credentialResolver?.environment(
-                    for: selectedProvider,
-                    credential: selectedCredential
+            await loadCatalog(for: provider, credential: credential, client: client)
+            await refreshCredentialState()
+        }
+    }
+
+    /// 拉一次目标渠道的目录并填进选择器；选择已变时丢弃这次结果。
+    private func loadCatalog(
+        for provider: SpeechProviderOption,
+        credential: SpeechProviderOption.Credential,
+        client: RustCLIClient
+    ) async {
+        do {
+            let environment = try await credentialResolver?.environment(
+                for: provider,
+                credential: credential
+            )
+            let catalog = try await SpeechService(client: client)
+                .voices(
+                    provider: provider,
+                    credential: credential,
+                    environment: environment ?? nil
                 )
-                let catalog = try await SpeechService(client: client)
-                    .voices(provider: selectedProvider, environment: environment ?? nil)
-                catalogVoices = catalog.receipt.voices
-                // Keep the committed voice selected when it exists in the new
-                // catalog; otherwise fall back to the first entry.
-                populateVoices(selecting: configuredProfileReceipt?.profile.voiceID)
-                speechStatusLabel.stringValue = catalogVoices.isEmpty
-                    ? "\(selectedProvider.displayName) 未返回可用音色，请确认密钥与计费方式。"
-                    : "\(selectedProvider.displayName) 可用音色 \(catalogVoices.count) 个。"
-                updateApplyButtonState()
-            } catch let SpeechServiceError.commandFailed(error) {
-                catalogVoices = []
-                populateVoices(selecting: nil)
-                speechStatusLabel.stringValue = error.userFacingDescription
-            } catch {
-                catalogVoices = []
-                populateVoices(selecting: nil)
-                speechStatusLabel.stringValue = error.localizedDescription
-            }
+            guard provider == selectedProvider, credential == selectedCredential else { return }
+            catalogVoices = catalog.receipt.voices
+            // Keep the committed voice selected when it exists in the new
+            // catalog; otherwise fall back to the first entry.
+            populateVoices(selecting: configuredProfileReceipt?.profile.voiceID)
+            speechStatusLabel.stringValue = catalogVoices.isEmpty
+                ? "\(provider.displayName) 未返回可用音色，请确认密钥与计费方式。"
+                : "\(provider.displayName) 可用音色 \(catalogVoices.count) 个。"
+            updateApplyButtonState()
+        } catch let SpeechServiceError.commandFailed(error) {
+            guard provider == selectedProvider, credential == selectedCredential else { return }
+            catalogVoices = []
+            populateVoices(selecting: nil)
+            speechStatusLabel.stringValue = error.userFacingDescription
+        } catch {
+            guard provider == selectedProvider, credential == selectedCredential else { return }
+            catalogVoices = []
+            populateVoices(selecting: nil)
+            speechStatusLabel.stringValue = error.localizedDescription
         }
     }
 
@@ -360,14 +526,26 @@ final class SettingsViewController: NSViewController {
                     try await credentialResolver.store(typed, for: provider, credential: credential)
                     apiKeyField.stringValue = ""
                 }
+                // 目标渠道没有声调控制时，必须显式把它归零：CLI 会拒绝一个它做不到的
+                // 参数，而错误信息对“我只是换了个渠道”的人来说很难理解。
+                let pitchReset = !provider.supportsPitch
+                    && (configuredProfileReceipt?.profile.pitch ?? 0) != 0
                 let response = try await SpeechService(client: client).setProfile(
                     provider: provider,
                     credential: credential,
                     voiceID: voiceID,
-                    apiKeyEnv: credential.environmentName(for: provider)
+                    apiKeyEnv: credential.environmentName(for: provider),
+                    pitch: provider.supportsPitch ? nil : 0
                 )
                 configuredProfileReceipt = response.receipt
-                speechStatusLabel.stringValue = "已切换到 \(provider.displayName)（\(credential.displayName)），音色 \(voiceID)。"
+                let walletLabel = provider.supportsCredentialSelection
+                    ? credential.displayName
+                    : "单一 API Key"
+                var status = "已切换到 \(provider.displayName)（\(walletLabel)），音色 \(voiceID)。"
+                if pitchReset {
+                    status += "\(provider.displayName) 没有声调控制，声调已归零。"
+                }
+                speechStatusLabel.stringValue = status
                 await refreshCredentialState()
                 updateApplyButtonState()
             } catch let SpeechServiceError.commandFailed(error) {
@@ -405,27 +583,31 @@ final class SettingsViewController: NSViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        updateCustomVoiceControls()
         Task {
             await loadConfiguredProfile()
             await refreshCredentialState()
+            updateCustomVoiceControls()
         }
     }
 
+    /// 当前选择对应的钥匙串条目是否已有密钥。
+    ///
+    /// 跟着选择器走而不是跟着已生效的配置走：用户正是在切换还没生效时，才需要知道
+    /// 目标渠道的 key 到底存没存进去。
     private func refreshCredentialState() async {
+        let name = selectedCredential.environmentName(for: selectedProvider)
         guard let credentialResolver else {
-            speechStatusLabel.stringValue = ""
+            apiKeyHintLabel.stringValue = "钥匙串条目：\(name)"
             return
         }
-        let stored: Bool
-        if speechClient != nil, let configured = configuredProfile {
-            stored = await credentialResolver.hasStoredSecret(
-                for: configured.provider,
-                credential: configured.credential
-            )
-        } else {
-            stored = await credentialResolver.hasStoredSecret()
-        }
-        speechStatusLabel.stringValue = stored ? "已保存密钥。" : "尚未保存密钥。"
+        let stored = await credentialResolver.hasStoredSecret(
+            for: selectedProvider,
+            credential: selectedCredential
+        )
+        apiKeyHintLabel.stringValue = stored
+            ? "钥匙串条目 \(name) 已保存密钥。"
+            : "钥匙串条目 \(name) 尚未保存密钥。"
     }
 
     @objc private func verifyCredential() {
@@ -434,27 +616,42 @@ final class SettingsViewController: NSViewController {
             return
         }
 
+        // 验证的是「当前选中的渠道与计费方式」，不是已经生效的那一个：用户正是在它
+        // 还没生效时才需要把 key 存进来，存到已生效渠道的条目上永远配不成新渠道。
+        let provider = selectedProvider
+        let credential = selectedCredential
         verifyButton.isEnabled = false
-        speechStatusLabel.stringValue = "正在验证…"
+        speechStatusLabel.stringValue =
+            "正在验证 \(provider.displayName)（\(provider.supportsCredentialSelection ? credential.displayName : "单一 API Key")）…"
 
         Task {
             defer { verifyButton.isEnabled = true }
             do {
                 let key = apiKeyField.stringValue
                 if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    try await credentialResolver.store(key)
+                    try await credentialResolver.store(key, for: provider, credential: credential)
                     apiKeyField.stringValue = ""
                 }
-                // `speech voices` is the only free command that still
-                // authenticates, so it is the only reliable probe: the CLI
-                // reports the variable's name but never whether it is set.
-                let catalog = try await SpeechService(
-                    client: client,
-                    credentialResolver: credentialResolver
-                ).voices()
-                speechStatusLabel.stringValue = catalog.receipt.stale
-                    ? "凭据有效。音色目录已过期（取自 \(catalog.receipt.fetchedAt ?? "未知时间")），生成前会自动刷新。"
-                    : "凭据有效，可用音色 \(catalog.receipt.voices.count) 个。"
+                let environment = try await credentialResolver.environment(
+                    for: provider,
+                    credential: credential
+                )
+                // 必须 `--refresh`：命中 24 小时缓存时 `voices` 根本不联网，「验证通过」
+                // 就成了缓存有效，而不是密钥有效。
+                let catalog = try await SpeechService(client: client).voices(
+                    refresh: true,
+                    provider: provider,
+                    credential: credential,
+                    environment: environment
+                )
+                guard provider == selectedProvider, credential == selectedCredential else { return }
+                catalogVoices = catalog.receipt.voices
+                populateVoices(selecting: configuredProfileReceipt?.profile.voiceID)
+                speechStatusLabel.stringValue = catalogVoices.isEmpty
+                    ? "凭据有效，但 \(provider.displayName) 未返回可用音色。"
+                    : "凭据有效：\(provider.displayName) 可用音色 \(catalogVoices.count) 个。选择音色后点「应用」。"
+                await refreshCredentialState()
+                updateApplyButtonState()
             } catch let SpeechServiceError.commandFailed(error) {
                 speechStatusLabel.stringValue = error.userFacingDescription
             } catch {

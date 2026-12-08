@@ -217,9 +217,10 @@ clip——改了音色或任一音调参数就是另一条、另一次计费—�
   面板把这一层显示在「导出音频」旁边：应用导出过这本书就直接写进去；没导出过就提示先
   在书籍详情「导出」本书的 Markdown。写进别的目录导出依然会成功，但那份音频不会被任何
   笔记引用 —— Markdown 只在自己的导出目录里找音频链接；
-- 设置页可以切换语音渠道（**SenseAudio** / **MiniMax**）与计费方式。切换是两步：选渠道只浏览
+- 设置页可以切换语音渠道（**SenseAudio** / **MiniMax** / **Fish Audio**）与计费方式。切换是两步：选渠道只浏览
   该渠道的音色，按「应用」才提交，避免 app 指向用户只是在考虑、且没存密钥的渠道。
-  取舍见 [ADR 0010](docs/adr/0010-second-speech-provider-and-credential-selection.md)，
+  取舍见 [ADR 0010](docs/adr/0010-second-speech-provider-and-credential-selection.md)
+  与 [ADR 0011](docs/adr/0011-third-speech-provider-fish-audio.md)，
   供应商侧规则见 [ADR 0007](docs/adr/0007-annotation-speech-generation-boundary.md)；
 - `speech export` 的全部参数都跟随 CLI 契约，图形界面不另立一套规则。
 
@@ -377,6 +378,10 @@ apple-books-exporter speech profile set --provider minimax --voice-id male-qn-qi
 # MiniMax 改用订阅 Key（自动切到 MINIMAX_SUBSCRIPTION_KEY）
 apple-books-exporter speech profile set --provider minimax --credential subscription --voice-id male-qn-qingse
 
+# 切到 Fish Audio（默认模型 s3-pro-free，未充值也能跑通；MP3 单声道）
+apple-books-exporter speech voices --provider fishaudio --refresh
+apple-books-exporter speech profile set --provider fishaudio --voice-id <目录里的模型 ID>
+
 # 恢复默认值（默认音色 male_0004_a，speed 1.0，volume 1.0，pitch 0，MP3/32000Hz）
 apple-books-exporter speech profile reset
 
@@ -388,13 +393,20 @@ apple-books-exporter speech profile show --json
   工作目录、`--config` 和导出目录无关；
 - 该文件**只保存非秘密配置**和 API Key 的**环境变量名**。默认值随渠道与计费方式而定：
   SenseAudio 是 `SENSEAUDIO_API_KEY`，MiniMax 按量计费是 `MINIMAX_API_KEY`，
-  MiniMax 订阅是 `MINIMAX_SUBSCRIPTION_KEY`。切换渠道或计费方式会自动切到对应变量名。
-  密钥值只从环境变量读取，永远不落盘；
-- `--provider` 接受 `senseaudio` 与 `minimax`。切换渠道且未显式给 `--model` 时回落到新渠道的
-  默认模型，并清空属于旧音色的 `emotion_label` / `style_label`；
+  MiniMax 订阅是 `MINIMAX_SUBSCRIPTION_KEY`，Fish Audio 是 `FISH_API_KEY`。
+  切换渠道或计费方式会自动切到对应变量名。密钥值只从环境变量读取，永远不落盘；
+- `--provider` 接受 `senseaudio`、`minimax` 与 `fishaudio`。切换渠道且未显式给 `--model` 时
+  回落到新渠道的默认模型（Fish Audio 是 `s3-pro-free`），并清空属于旧音色的
+  `emotion_label` / `style_label`；
+- **音频规格是渠道属性**：SenseAudio 与 MiniMax 是 MP3/32000Hz/128kbps/双声道，
+  Fish Audio 的 MP3 固定为**单声道**。切换渠道时规格跟着换；`validate_audio` 逐字段比对
+  供应商真实产出的帧头，规格对不上就是 `SPEECH_AUDIO_INVALID`；
+- **Fish Audio 没有声调参数**。切到该渠道时 `pitch` 必须为 0，否则返回
+  `SPEECH_PROFILE_INVALID`（`details.reason: unsupported_parameter`）——不让 profile
+  声称一个供应商做不到的参数；
 - `--credential` 接受 `api_points`（按量计费 API Key）与 `subscription`（订阅 Key），
-  **只在 MiniMax 上有效**。SenseAudio 只有一个 Bearer 凭证，传这个参数会直接返回
-  `SPEECH_PROFILE_INVALID`——静默接受会让用户以为配额切换了，实际毫无作用；
+  **只在 MiniMax 上有效**。SenseAudio 与 Fish Audio 都只有一个 Bearer 凭证，传这个参数会
+  直接返回 `SPEECH_PROFILE_INVALID`——静默接受会让用户以为配额切换了，实际毫无作用；
 - `speed` 取值 `0.5`–`2.0`，`volume` 取值 `0.01`–`10.0`，两者最多两位小数且不做四舍五入；
   `pitch` 为 `-12`–`12` 的整数。非法、非有限、需要舍入或越界的值都返回稳定错误
   `SPEECH_PROFILE_INVALID`（JSON 模式下带 `details.field` / `details.reason`）；
@@ -418,18 +430,45 @@ apple-books-exporter speech voices --refresh
 # 只读查看另一个渠道的目录，不改变当前配置
 apple-books-exporter speech voices --provider minimax
 
+# 用订阅 Key 查看目录（不加 --credential 时按按量计费取 MINIMAX_API_KEY）
+apple-books-exporter speech voices --provider minimax --credential subscription --refresh
+
 # 机器可读 JSON（成功只写 stdout，失败只写 stderr）
 apple-books-exporter speech voices --json
 ```
 
 - 目录按渠道分别缓存到 `~/Library/Application Support/books-exporter/speech/voices/<provider>.json`；
   24 小时内直接复用，`--refresh` 强制绕过缓存；
-- `--provider <senseaudio|minimax>` 只读地查看另一个渠道的目录：**不写配置、不写 Voice Profile**。
+- **自定义音色（手填 ID + 名字）**：目录只取得到一页，平台上的其余音色用
+  `speech voice` 自己维护。它们存到 `voices/<provider>.custom.json`，并在每次读目录时
+  并入（`source_type: "custom"`），所以 `profile set` 与生成都能看到它们；一次目录刷新
+  不会把它们抹掉：
+
+  ```bash
+  # 加入（会先向供应商核实这个 ID 真的存在且能合成）
+  apple-books-exporter speech voice add <VOICE_ID> --name "我的旁白" --provider fishaudio
+
+  # 查看 / 移除
+  apple-books-exporter speech voice list --provider fishaudio
+  apple-books-exporter speech voice remove <VOICE_ID> --provider fishaudio
+  ```
+
+  核实不通过的 ID 不会被保存（`SPEECH_VOICE_UNAVAILABLE`），不支持单条查询的渠道直接拒绝
+  （`SPEECH_VOICE_IMPORT_UNSUPPORTED`）——一个拼错的 ID 进了本地目录，错误拖到生成时才
+  暴露时，请求已经发出、钱已经花了。目前只有 Fish Audio 提供 `GET /model/{id}`。
+- `--provider <senseaudio|minimax|fishaudio>` 只读地查看另一个渠道的目录：**不写配置、不写 Voice Profile**。
   这是切换渠道前必须的能力——`profile set` 要求音色对目标渠道可用，没有它就无法先看再选；
+- `--credential <api_points|subscription>` 只读地指定这次查询用哪个钱包的密钥。订阅 Key 与按量
+  Key 存在不同环境变量里，而 `--provider` 默认按按量计费取密钥名；不带这个参数，只有订阅 Key
+  的账号会得到一个指向 `MINIMAX_API_KEY` 的缺 key 报错。SenseAudio 只有一个钱包，显式拒绝；
 - 刷新失败且存在旧目录时，人类输出和 JSON 都会标记 `stale=true`、保留 `fetched_at`，
   并返回 `stale_catalog` warning。旧目录**不是**当前账号权限的保证，不能授权语音生成；
 - 音色 ID 与情感/风格标签都来自供应商响应，不从 `voice_id` 后缀推断，也不生成目录里
   不存在的标签组合；
+- **Fish Audio 的目录是两段拼起来的**：账号自己的音色模型（`GET /model?self=true`）
+  加公共音色库第一页。Fish Audio 没有「系统音色」：只拉自己那一页时，新账号看到的是
+  一个空列表，而 `profile set` 又要求音色对目标渠道可用。训练中、训练失败、被下架与
+  非 TTS 的模型会被过滤；自有音色标 `cloned`，公共音色标 `system`；
 - 本地缓存文件损坏或 schema 不匹配不会阻断 `--refresh`：刷新成功后原子替换掉损坏文档。
 
 ### 语音生成（唯一会产生费用的操作）

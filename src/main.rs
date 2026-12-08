@@ -184,6 +184,14 @@ enum SpeechCommands {
         #[arg(long)]
         provider: Option<String>,
 
+        /// 以指定计费方式的密钥浏览目录，只读，不改变当前配置
+        ///
+        /// 订阅 Key 与按量 Key 存在不同的环境变量里，而 `--provider` 只覆盖 provider、
+        /// 默认按按量计费取密钥名。没有这个参数，订阅 Key 在切换前既无法验证也无法浏览
+        /// 目录——而 `set` 又要求音色对目标渠道可用。只对支持凭证选择的 provider 有效。
+        #[arg(long)]
+        credential: Option<String>,
+
         /// 以稳定的机器可读 JSON 输出
         #[arg(long)]
         json: bool,
@@ -193,6 +201,16 @@ enum SpeechCommands {
     Profile {
         #[command(subcommand)]
         command: SpeechProfileCommands,
+    },
+
+    /// 维护本机自定义音色（ID + 名字），不联网浏览目录
+    ///
+    /// 用于目录里没有、但用户知道 ID 的音色：公共音色库有上千条，`speech voices`
+    /// 只取一页。`add` 会先向供应商核实这个 ID，核实不通过就不会保存。
+    /// 自定义条目会并入该渠道的 Voice Catalog，因此 `profile set` 与生成都能看到它们。
+    Voice {
+        #[command(subcommand)]
+        command: SpeechVoiceCommands,
     },
 
     /// 为一个 Annotation 的高亮或笔记生成并缓存一个 Speech Clip
@@ -320,6 +338,52 @@ enum SpeechCacheCommands {
 enum SpeechHistoryCommands {
     /// 只删除 attempt history；不清缓存、不清 unknown gate、不碰用户导出
     Clear {
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpeechVoiceCommands {
+    /// 列出本机保存的自定义音色
+    List {
+        /// 只看某个渠道（默认当前配置的渠道）
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 加入一个音色（会先向供应商核实这个 ID）
+    Add {
+        /// 供应商的音色 ID（Fish Audio 是模型 ID）
+        voice_id: String,
+
+        /// 下拉框里显示的名字；不填就用供应商返回的标题
+        #[arg(long)]
+        name: Option<String>,
+
+        /// 加到哪个渠道（默认当前配置的渠道）
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 移除一个自定义音色（不联网，幂等）
+    Remove {
+        /// 要移除的音色 ID
+        voice_id: String,
+
+        /// 从哪个渠道移除（默认当前配置的渠道）
+        #[arg(long)]
+        provider: Option<String>,
+
         /// 以稳定的机器可读 JSON 输出
         #[arg(long)]
         json: bool,
@@ -518,16 +582,21 @@ async fn cmd_speech(command: SpeechCommands) -> anyhow::Result<()> {
         SpeechCommands::Voices {
             refresh,
             provider,
+            credential,
             json: true,
         } => {
-            finish_machine(speech_voices_json(refresh, provider.as_deref()).await);
+            finish_machine(
+                speech_voices_json(refresh, provider.as_deref(), credential.as_deref()).await,
+            );
             Ok(())
         }
         SpeechCommands::Voices {
             refresh,
             provider,
+            credential,
             json: false,
-        } => cmd_speech_voices(refresh, provider.as_deref()).await,
+        } => cmd_speech_voices(refresh, provider.as_deref(), credential.as_deref()).await,
+        SpeechCommands::Voice { command } => cmd_speech_voice(command).await,
         SpeechCommands::Profile { command } => match command {
             SpeechProfileCommands::Show { json: true } => {
                 finish_machine(speech_profile_show_json());
@@ -824,7 +893,10 @@ async fn cmd_speech_generate(arguments: GenerateArguments) -> anyhow::Result<()>
         }
         Err(error) => {
             if arguments.json {
-                fail_machine(speech_machine::generate_error_response(&error));
+                fail_machine(speech_machine::with_provider(
+                    speech_machine::generate_error_response(&error),
+                    &configured_provider_label(None),
+                ));
             }
             Err(speech_generate_error(error))
         }
@@ -1222,25 +1294,174 @@ fn cmd_speech_profile_set(draft: ProfileDraft) -> anyhow::Result<()> {
 async fn speech_voices_json(
     refresh: bool,
     provider_override: Option<&str>,
+    credential_override: Option<&str>,
 ) -> Result<String, MachineError> {
-    let outcome = load_speech_voice_catalog(refresh, provider_override)
+    let outcome = load_speech_voice_catalog(refresh, provider_override, credential_override)
         .await
-        .map_err(|error| speech_machine::error_response(&error))?;
+        .map_err(|error| {
+            // 失败信封里的 `details.provider` 必须是实际查询的渠道：目录失败时
+            // “到底哪家失败了”就是用户唯一需要的信息。
+            speech_machine::with_provider(
+                speech_machine::error_response(&error),
+                &configured_provider_label(provider_override),
+            )
+        })?;
     serde_json::to_string(&VoiceCatalogResponse::new(&outcome))
         .map_err(|error| MachineError::protocol_serialization_failed(error.to_string()))
 }
 
-async fn cmd_speech_voices(refresh: bool, provider: Option<&str>) -> anyhow::Result<()> {
-    let outcome = load_speech_voice_catalog(refresh, provider)
+/// 当前生效的 provider 名；读不到配置时按首版默认值报告。
+///
+/// 只用于错误信封里的 `details.provider` 标签。`ProviderError` 刻意不带 provider，
+/// 这个标签只能由知道配置的一侧补上，而失败路径上的配置读取只是一次本地读文件。
+fn configured_provider_label(provider_override: Option<&str>) -> String {
+    if let Some(provider) = provider_override.and_then(speech::SpeechProvider::parse) {
+        return provider.as_str().to_string();
+    }
+    speech_store()
+        .ok()
+        .and_then(|store| store.load_config().ok())
+        .and_then(|config| speech::SpeechProvider::parse(&config.profile.provider))
+        .map(|provider| provider.as_str().to_string())
+        .unwrap_or_else(|| speech::SENSEAUDIO_PROVIDER.to_string())
+}
+
+async fn cmd_speech_voices(
+    refresh: bool,
+    provider: Option<&str>,
+    credential: Option<&str>,
+) -> anyhow::Result<()> {
+    let outcome = load_speech_voice_catalog(refresh, provider, credential)
         .await
         .map_err(speech_error)?;
     print_voice_catalog(&outcome);
     Ok(())
 }
 
+async fn cmd_speech_voice(command: SpeechVoiceCommands) -> anyhow::Result<()> {
+    match command {
+        SpeechVoiceCommands::List { provider, json } => {
+            let result = speech_store().and_then(|store| {
+                speech::list_custom_voices(&store, &configured_provider_label(provider.as_deref()))
+            });
+            report_custom_voices(json, "voice_list", result)
+        }
+        SpeechVoiceCommands::Remove {
+            voice_id,
+            provider,
+            json,
+        } => {
+            let result = speech_store().and_then(|store| {
+                speech::remove_custom_voice(
+                    &store,
+                    &configured_provider_label(provider.as_deref()),
+                    &voice_id,
+                )
+            });
+            report_custom_voices(json, "voice_remove", result)
+        }
+        SpeechVoiceCommands::Add {
+            voice_id,
+            name,
+            provider,
+            json,
+        } => {
+            let result = async {
+                let (provider_name, adapter) = speech_adapter_for(provider.as_deref())?;
+                let store = speech_store()?;
+                let outcome = speech::add_custom_voice(
+                    &store,
+                    &provider_name,
+                    &voice_id,
+                    name.as_deref(),
+                    || adapter.fetch_voice(&voice_id),
+                )
+                .await?;
+                // 自定义条目只有并进目录才能被 `profile set` 与生成看到。这里顺带
+                // 保证该渠道有一份目录：从未浏览过目录的机器上，加进来的 ID 会
+                // 一直不可用，而错误只会在生成时才出现。
+                let _ = speech::load_or_refresh_voice_catalog(
+                    &store,
+                    &provider_name,
+                    chrono::Utc::now(),
+                    false,
+                    || adapter.fetch_catalog(),
+                )
+                .await;
+                Ok(outcome)
+            }
+            .await;
+            report_custom_voices(json, "voice_add", result)
+        }
+    }
+}
+
+/// 输出自定义音色操作的结果；JSON 模式成功只写 stdout，失败只写 stderr。
+fn report_custom_voices(
+    json: bool,
+    operation: &'static str,
+    result: Result<speech::CustomVoiceOutcome, SpeechError>,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(outcome) => {
+            if json {
+                let payload = speech_machine::CustomVoiceResponse::new(
+                    operation,
+                    &outcome.provider,
+                    &outcome.voices,
+                    outcome.voice_id.as_deref(),
+                );
+                finish_machine(Ok(
+                    serde_json::to_string(&payload).expect("serialize custom voice receipt")
+                ));
+                return Ok(());
+            }
+            print_custom_voices(&outcome);
+            Ok(())
+        }
+        Err(error) if json => fail_machine(speech_machine::error_response(&error)),
+        Err(error) => Err(speech_error(error)),
+    }
+}
+
+fn print_custom_voices(outcome: &speech::CustomVoiceOutcome) {
+    if outcome.voices.is_empty() {
+        println!("{} 没有自定义音色。", outcome.provider);
+        return;
+    }
+    println!(
+        "{} 的自定义音色（{} 个）：",
+        outcome.provider,
+        outcome.voices.len()
+    );
+    for voice in &outcome.voices {
+        println!("  {}  {}", voice.voice_id, voice.voice_name);
+    }
+}
+
+/// 按渠道构造适配器；不提供覆盖时用当前配置的渠道。
+fn speech_adapter_for(
+    provider_override: Option<&str>,
+) -> Result<(String, speech::SpeechAdapter), SpeechError> {
+    let store = speech_store()?;
+    let mut config = store.load_config().map_err(SpeechError::Storage)?;
+    if let Some(raw) = provider_override {
+        let provider = speech::SpeechProvider::parse(raw)
+            .ok_or_else(|| SpeechError::Profile(speech::ProfileError::unsupported_provider(raw)))?;
+        config.profile.provider = provider.as_str().to_string();
+        config.credential = provider.default_credential();
+        config.api_key_env = provider
+            .default_api_key_env_for(config.credential)
+            .to_string();
+    }
+    let adapter = speech::SpeechAdapter::build(&config)?;
+    Ok((config.profile.provider, adapter))
+}
+
 async fn load_speech_voice_catalog(
     refresh: bool,
     provider_override: Option<&str>,
+    credential_override: Option<&str>,
 ) -> Result<speech::VoiceCatalogOutcome, SpeechError> {
     let store = speech_store()?;
     let mut config = store.load_config().map_err(SpeechError::Storage)?;
@@ -1250,8 +1471,26 @@ async fn load_speech_voice_catalog(
             SpeechError::Profile(speech::profile::ProfileError::unsupported_provider(raw))
         })?;
         config.profile.provider = provider.as_str().to_string();
-        config.credential = provider.default_credential();
-        config.api_key_env = config.credential.default_api_key_env().to_string();
+        // 没指定计费方式时按该 provider 的默认值取密钥名；指定了就按指定的取，
+        // 否则订阅 Key 会被当成按量 Key 发出去，得到一个指向错误变量名的 401。
+        config.credential = match credential_override {
+            Some(kind) => speech::profile::resolve_credential(provider.as_str(), kind)
+                .map_err(SpeechError::Profile)?,
+            None => provider.default_credential(),
+        };
+        config.api_key_env = provider
+            .default_api_key_env_for(config.credential)
+            .to_string();
+    } else if let Some(kind) = credential_override {
+        // 没换渠道却指定了计费方式：按当前 provider 校验，不支持的组合照旧拒绝。
+        config.credential = speech::profile::resolve_credential(&config.profile.provider, kind)
+            .map_err(SpeechError::Profile)?;
+        config.api_key_env = match speech::SpeechProvider::parse(&config.profile.provider) {
+            Some(provider) => provider
+                .default_api_key_env_for(config.credential)
+                .to_string(),
+            None => config.credential.default_api_key_env().to_string(),
+        };
     }
     let adapter = speech::SpeechAdapter::build(&config)?;
     let provider = adapter.provider().to_string();
@@ -1290,6 +1529,9 @@ fn speech_error(error: SpeechError) -> anyhow::Error {
         SpeechError::VoiceCatalog(error) => anyhow::anyhow!("{error}"),
         SpeechError::VoiceUnavailable { provider, voice_id } => anyhow::anyhow!(
             "voice '{voice_id}' 对 Speech Provider '{provider}' 不可用；请先刷新 Voice Catalog 后重新选择可用音色"
+        ),
+        SpeechError::VoiceImportUnsupported { provider } => anyhow::anyhow!(
+            "Speech Provider '{provider}' 不支持按 ID 查询单个音色；请用 `speech voices` 浏览目录后选择"
         ),
     }
 }

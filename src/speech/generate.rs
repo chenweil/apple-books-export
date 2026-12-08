@@ -343,13 +343,13 @@ impl GenerationError {
             Self::VoiceUnavailable { reason, .. } => reason.as_str(),
             Self::VoiceCatalog(_) => "voice_catalog_unavailable",
             Self::MissingApiKey => "missing_api_key",
-            Self::ProviderFailed { code, .. } => {
-                if *code == "SPEECH_RATE_LIMITED" {
-                    "rate_limited"
-                } else {
-                    "provider_failed"
-                }
-            }
+            Self::ProviderFailed { code, .. } => match *code {
+                "SPEECH_RATE_LIMITED" => "rate_limited",
+                // 额度耗尽是用户能直接采取行动的条件（充值 / 换钱包），塌缩成
+                // `provider_failed` 会让 attempt history 丢掉唯一有用的那一条线索。
+                "SPEECH_QUOTA_EXHAUSTED" => "quota_exhausted",
+                _ => "provider_failed",
+            },
             Self::Unknown { .. } => "result_unknown",
             Self::AudioInvalid { .. } => "provider_succeeded_artifact_missing",
             Self::ArtifactCommit { .. } => "artifact_commit_failed",
@@ -428,7 +428,7 @@ impl GenerationError {
                 if *code == "SPEECH_RATE_LIMITED" {
                     "Wait for the provider rate limit to clear, then retry the generation."
                 } else {
-                    "Verify the SenseAudio API key and endpoint, then retry the generation."
+                    "Check the speech channel's API key variable and endpoint, then retry the generation."
                 }
             }
             Self::Unknown { .. } => {

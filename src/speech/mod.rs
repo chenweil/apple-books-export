@@ -9,6 +9,7 @@ pub mod cache;
 pub mod catalog;
 pub mod clip;
 pub mod export;
+pub mod fishaudio;
 pub mod generate;
 pub mod machine;
 pub mod minimax;
@@ -45,17 +46,21 @@ pub use export::{
     SpeechExportManifest, AUDIO_SUBDIRECTORY, EXPORT_LOCATOR_SCHEMA_VERSION, SHORT_FINGERPRINT_LEN,
     SPEECH_EXPORT_MANIFEST_SCHEMA_VERSION,
 };
+pub use fishaudio::{
+    FishAudioClient, FishAudioSynthesisRequest, FISH_API_BASE_URL_ENV, FISH_DEFAULT_BASE_URL,
+};
 pub use generate::{
     generate_clip, normalize_recorded_failure_code, to_adapter_request, GenerateOutcome,
     GenerationError, GenerationInput, GenerationOverrides, GenerationRequest, SpeechClipSource,
     SpeechSynthesisOutcome, SpeechSynthesisRequest,
 };
 pub use machine::{
-    is_stable_speech_error_code, SpeechCacheClearReceipt, SpeechCacheClearResponse,
-    SpeechCacheStatusReceipt, SpeechCacheStatusResponse, SpeechGenerateReceipt,
-    SpeechGenerateResponse, SpeechHistoryClearReceipt, SpeechHistoryClearResponse,
-    SpeechPlayReceipt, SpeechPlayResponse, SpeechProfileDto, SpeechProfileResponse,
-    VoiceCatalogReceipt, VoiceCatalogResponse, VoiceCatalogVoiceDto, STABLE_SPEECH_ERROR_CODES,
+    is_stable_speech_error_code, CustomVoiceDto, CustomVoiceReceipt, CustomVoiceResponse,
+    SpeechCacheClearReceipt, SpeechCacheClearResponse, SpeechCacheStatusReceipt,
+    SpeechCacheStatusResponse, SpeechGenerateReceipt, SpeechGenerateResponse,
+    SpeechHistoryClearReceipt, SpeechHistoryClearResponse, SpeechPlayReceipt, SpeechPlayResponse,
+    SpeechProfileDto, SpeechProfileResponse, VoiceCatalogReceipt, VoiceCatalogResponse,
+    VoiceCatalogVoiceDto, STABLE_SPEECH_ERROR_CODES,
 };
 pub use minimax::{
     classify_base_resp as classify_minimax_base_resp, MinimaxClient, MinimaxSynthesisRequest,
@@ -68,13 +73,14 @@ pub use play::{
 pub use profile::{
     resolve_generation_profile, AudioSettings, Hundredths, ProfileDraft, ProfileError,
     ProfileErrorReason, ProfileVerification, VerificationStatus, VoiceProfile, DEFAULT_API_KEY_ENV,
-    DEFAULT_API_KEY_ENV_MINIMAX, DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION, DEFAULT_MODEL,
-    DEFAULT_VOICE_ID, MINIMAX_PROVIDER, SENSEAUDIO_PROVIDER,
+    DEFAULT_API_KEY_ENV_FISH, DEFAULT_API_KEY_ENV_MINIMAX,
+    DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION, DEFAULT_MODEL, DEFAULT_MODEL_FISH, DEFAULT_VOICE_ID,
+    DEFAULT_VOICE_ID_FISH, FISH_PROVIDER, MINIMAX_PROVIDER, SENSEAUDIO_PROVIDER,
 };
 pub use provider::load_or_refresh_voice_catalog;
 pub use provider::{
     CachedVoiceCatalogSource, CredentialKind, ProviderError, SpeechProvider, SynthesisResponse,
-    VoiceCatalogError, VoiceCatalogOutcome, SUPPORTED_PROVIDERS,
+    VoiceCatalogError, VoiceCatalogOutcome, VoiceLookup, SUPPORTED_PROVIDERS,
 };
 pub use rehydrate::{
     find_verified_exported_clip, ExportCandidateOrigin, ExportLookup, ExportRejection,
@@ -84,8 +90,8 @@ pub use senseaudio::{
     SenseAudioClient, SynthesisRequest, SENSEAUDIO_API_BASE_URL_ENV, SENSEAUDIO_DEFAULT_BASE_URL,
 };
 pub use store::{
-    SpeechConfig, SpeechStore, SpeechStoreError, SPEECH_CONFIG_SCHEMA_VERSION,
-    VOICE_CATALOG_SCHEMA_VERSION,
+    SpeechConfig, SpeechStore, SpeechStoreError, CUSTOM_VOICE_SCHEMA_VERSION,
+    SPEECH_CONFIG_SCHEMA_VERSION, VOICE_CATALOG_SCHEMA_VERSION,
 };
 pub use text::{
     escape_provider_control_markup, estimate_billing_characters, normalize_speech_text, sha256_hex,
@@ -95,6 +101,7 @@ pub use text::{
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
+use std::future::Future;
 use std::path::PathBuf;
 
 /// 按当前配置选中的供应商适配器。
@@ -122,6 +129,13 @@ enum AdapterInner {
         /// 合成客户端。
         synthesis: MinimaxClient,
     },
+    /// Fish Audio。
+    FishAudio {
+        /// 音色目录客户端。
+        catalog: FishAudioClient,
+        /// 合成客户端。
+        synthesis: FishAudioClient,
+    },
 }
 
 impl SpeechAdapter {
@@ -148,6 +162,14 @@ impl SpeechAdapter {
                     SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
                 })?,
             },
+            Some(SpeechProvider::FishAudio) => AdapterInner::FishAudio {
+                catalog: FishAudioClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
+                synthesis: FishAudioClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
+            },
             None => {
                 // 配置校验已经拦过未知 provider；到这里说明配置被绕过或被手工改坏。
                 return Err(SpeechError::Profile(
@@ -167,6 +189,7 @@ impl SpeechAdapter {
         match self.inner {
             AdapterInner::SenseAudio { .. } => SpeechProvider::SenseAudio.as_str(),
             AdapterInner::MiniMax { .. } => SpeechProvider::MiniMax.as_str(),
+            AdapterInner::FishAudio { .. } => SpeechProvider::FishAudio.as_str(),
         }
     }
 
@@ -175,6 +198,7 @@ impl SpeechAdapter {
         match &self.inner {
             AdapterInner::SenseAudio { catalog, .. } => catalog.fetch_catalog().await,
             AdapterInner::MiniMax { catalog, .. } => catalog.fetch_catalog().await,
+            AdapterInner::FishAudio { catalog, .. } => catalog.fetch_catalog().await,
         }
     }
 
@@ -194,6 +218,22 @@ impl SpeechAdapter {
                     .synthesize(&MinimaxSynthesisRequest::from(request))
                     .await
             }
+            AdapterInner::FishAudio { synthesis, .. } => {
+                synthesis
+                    .synthesize(&FishAudioSynthesisRequest::from(request))
+                    .await
+            }
+        }
+    }
+
+    /// 按 ID 查询单个音色。只有能单个查询的渠道会真的发请求。
+    pub async fn fetch_voice(
+        &self,
+        voice_id: &str,
+    ) -> Result<provider::VoiceLookup, ProviderError> {
+        match &self.inner {
+            AdapterInner::FishAudio { catalog, .. } => catalog.fetch_voice(voice_id).await,
+            _ => Ok(provider::VoiceLookup::Unsupported),
         }
     }
 }
@@ -312,6 +352,11 @@ pub enum SpeechError {
         /// 被拒绝的音色 ID。
         voice_id: String,
     },
+    /// 该渠道不支持按 ID 查询单个音色，因而不能接受手填的自定义音色。
+    VoiceImportUnsupported {
+        /// Speech Provider。
+        provider: String,
+    },
 }
 
 impl std::fmt::Display for SpeechError {
@@ -323,6 +368,10 @@ impl std::fmt::Display for SpeechError {
             Self::VoiceUnavailable { provider, voice_id } => write!(
                 f,
                 "voice '{voice_id}' is not available for provider '{provider}'"
+            ),
+            Self::VoiceImportUnsupported { provider } => write!(
+                f,
+                "provider '{provider}' cannot look up a single voice by id"
             ),
         }
     }
@@ -383,12 +432,17 @@ pub fn show_profile(store: &SpeechStore) -> Result<ProfileOutcome, SpeechError> 
 /// 必须**同时**看渠道和钱包：只看渠道会拿 MiniMax 的按量默认值去和订阅变量名比较，
 /// 永远不相等，于是「切回按量计费」时变量名就再也切不回去了。
 fn default_key_env_for(config: &SpeechConfig) -> String {
-    match SpeechProvider::parse(&config.profile.provider) {
-        Some(provider) if provider.supports_credential_selection() => {
-            config.credential.default_api_key_env().to_string()
-        }
-        Some(provider) => provider.default_api_key_env().to_string(),
-        None => String::new(),
+    default_key_env(
+        SpeechProvider::parse(&config.profile.provider),
+        config.credential,
+    )
+}
+
+/// 目标渠道与钱包组合对应的默认密钥变量名。
+fn default_key_env(provider: Option<SpeechProvider>, credential: CredentialKind) -> String {
+    match provider {
+        Some(provider) => provider.default_api_key_env_for(credential).to_string(),
+        None => credential.default_api_key_env().to_string(),
     }
 }
 
@@ -436,7 +490,7 @@ pub fn set_profile(
             || (credential != current.credential
                 && current.api_key_env == default_key_env_for(&current)) =>
         {
-            credential.default_api_key_env().to_string()
+            default_key_env(SpeechProvider::parse(&profile.provider), credential)
         }
         None => current.api_key_env.clone(),
     };
@@ -479,6 +533,160 @@ pub fn reset_profile(store: &SpeechStore) -> Result<ProfileOutcome, SpeechError>
     store.save_config(&config).map_err(SpeechError::Storage)?;
     let warnings = vec![SpeechWarning::unverified(Some(UnverifiedReason::NoCatalog))];
     Ok(finish(ProfileOperation::Reset, config, store, warnings))
+}
+
+/// `speech voice`：一次自定义音色操作的结果。
+#[derive(Debug)]
+pub struct CustomVoiceOutcome {
+    /// 操作针对的渠道（规范名）。
+    pub provider: String,
+    /// 操作完成后本机保存的完整列表。
+    pub voices: Vec<CatalogVoice>,
+    /// 刚被加入或移除的条目 ID；`list` 时为 `None`。
+    pub voice_id: Option<String>,
+}
+
+/// 把一个用户指定的音色加入本机自定义音色列表。
+///
+/// 顺序固定：先向供应商核实这个 ID（能核实就说明渠道支持），再落盘。核实不通过的
+/// ID 不会进去：一个拼错的 ID 一旦进了本地目录，错误会拖到第一次语音生成时才暴露，
+/// 而那时请求已经发出、钱已经花了。
+///
+/// 核实由调用方注入（与目录刷新同一个 seam）：store 不发网络请求。
+pub async fn add_custom_voice<F, Fut>(
+    store: &SpeechStore,
+    provider: &str,
+    voice_id: &str,
+    name: Option<&str>,
+    fetch: F,
+) -> Result<CustomVoiceOutcome, SpeechError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<provider::VoiceLookup, ProviderError>>,
+{
+    let target = SpeechProvider::parse(provider).ok_or_else(|| {
+        SpeechError::Profile(profile::ProfileError::new(
+            Some("provider"),
+            profile::ProfileErrorReason::UnsupportedProvider,
+            Some(provider),
+        ))
+    })?;
+    if !target.supports_voice_lookup() {
+        return Err(SpeechError::VoiceImportUnsupported {
+            provider: target.as_str().to_string(),
+        });
+    }
+
+    let voice_id = voice_id.trim();
+    if voice_id.is_empty() {
+        return Err(SpeechError::Profile(profile::ProfileError::new(
+            Some("voice_id"),
+            profile::ProfileErrorReason::Missing,
+            None,
+        )));
+    }
+    let name = name.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(name) = name {
+        if name.chars().any(char::is_control) {
+            return Err(SpeechError::Profile(profile::ProfileError::new(
+                Some("name"),
+                profile::ProfileErrorReason::InvalidFormat,
+                Some(name),
+            )));
+        }
+    }
+
+    let mut entry = match fetch().await {
+        Ok(provider::VoiceLookup::Found(voice)) => voice,
+        Ok(provider::VoiceLookup::Unsupported) => {
+            return Err(SpeechError::VoiceImportUnsupported {
+                provider: target.as_str().to_string(),
+            })
+        }
+        Ok(provider::VoiceLookup::Missing) => {
+            return Err(SpeechError::VoiceUnavailable {
+                provider: target.as_str().to_string(),
+                voice_id: voice_id.to_string(),
+            })
+        }
+        Err(error) => {
+            return Err(SpeechError::VoiceCatalog(
+                provider::VoiceCatalogError::Provider(error),
+            ))
+        }
+    };
+
+    // 用户给的名字优先：他可能就是想让下拉框里显示一个自己认得出的标签。
+    if let Some(name) = name {
+        entry.voice_name = name.to_string();
+    }
+    entry.voice_id = voice_id.to_string();
+    entry.source_type = catalog::CatalogSourceType::Custom;
+
+    let mut voices = store
+        .load_custom_voices(target.as_str())
+        .map_err(SpeechError::Storage)?;
+    voices.retain(|voice| voice.voice_id != entry.voice_id);
+    voices.push(entry);
+    store
+        .save_custom_voices(target.as_str(), &voices)
+        .map_err(SpeechError::Storage)?;
+
+    Ok(CustomVoiceOutcome {
+        provider: target.as_str().to_string(),
+        voices,
+        voice_id: Some(voice_id.to_string()),
+    })
+}
+
+/// 从本机自定义音色列表里移除一个条目。不联网，幂等。
+pub fn remove_custom_voice(
+    store: &SpeechStore,
+    provider: &str,
+    voice_id: &str,
+) -> Result<CustomVoiceOutcome, SpeechError> {
+    let target = SpeechProvider::parse(provider).ok_or_else(|| {
+        SpeechError::Profile(profile::ProfileError::new(
+            Some("provider"),
+            profile::ProfileErrorReason::UnsupportedProvider,
+            Some(provider),
+        ))
+    })?;
+    let voice_id = voice_id.trim();
+    let mut voices = store
+        .load_custom_voices(target.as_str())
+        .map_err(SpeechError::Storage)?;
+    voices.retain(|voice| voice.voice_id != voice_id);
+    store
+        .save_custom_voices(target.as_str(), &voices)
+        .map_err(SpeechError::Storage)?;
+    Ok(CustomVoiceOutcome {
+        provider: target.as_str().to_string(),
+        voices,
+        voice_id: Some(voice_id.to_string()),
+    })
+}
+
+/// 列出本机自定义音色。不联网，也不创建任何文件。
+pub fn list_custom_voices(
+    store: &SpeechStore,
+    provider: &str,
+) -> Result<CustomVoiceOutcome, SpeechError> {
+    let target = SpeechProvider::parse(provider).ok_or_else(|| {
+        SpeechError::Profile(profile::ProfileError::new(
+            Some("provider"),
+            profile::ProfileErrorReason::UnsupportedProvider,
+            Some(provider),
+        ))
+    })?;
+    let voices = store
+        .load_custom_voices(target.as_str())
+        .map_err(SpeechError::Storage)?;
+    Ok(CustomVoiceOutcome {
+        provider: target.as_str().to_string(),
+        voices,
+        voice_id: None,
+    })
 }
 
 /// `speech cache clear`：删除可淘汰 Cached Speech Clip，并显式清除没有有效音频的

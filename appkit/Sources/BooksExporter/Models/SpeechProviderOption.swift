@@ -12,6 +12,7 @@ import Foundation
 enum SpeechProviderOption: String, CaseIterable {
     case senseAudio = "senseaudio"
     case miniMax = "minimax"
+    case fishAudio = "fishaudio"
 
     /// Stable name used on the command line and in the config file.
     var identifier: String { rawValue }
@@ -20,6 +21,7 @@ enum SpeechProviderOption: String, CaseIterable {
         switch self {
         case .senseAudio: return "SenseAudio"
         case .miniMax: return "MiniMax"
+        case .fishAudio: return "Fish Audio"
         }
     }
 
@@ -28,6 +30,8 @@ enum SpeechProviderOption: String, CaseIterable {
         switch self {
         case .senseAudio: return "sensenova-tts-2.0"
         case .miniMax: return "speech-2.8-hd"
+        // 免费档与 s3-pro 是同一个模型，没有充值也能跑通。
+        case .fishAudio: return "s3-pro-free"
         }
     }
 
@@ -38,6 +42,7 @@ enum SpeechProviderOption: String, CaseIterable {
         switch self {
         case .senseAudio: return "male_0004_a"
         case .miniMax: return "male-qn-qingse"
+        case .fishAudio: return "9a9cf47702da476aa4629e2506d4a857"
         }
     }
 
@@ -49,6 +54,24 @@ enum SpeechProviderOption: String, CaseIterable {
     /// so a channel with one wallet must not offer the choice.
     var supportsCredentialSelection: Bool {
         self == .miniMax
+    }
+
+    /// Whether the channel accepts a pitch parameter at all.
+    ///
+    /// Fish Audio's TTS contract has none. The picker is disabled rather than
+    /// left live: a slider that changes nothing is a promise the channel does
+    /// not keep, and the CLI refuses a non-zero pitch for that channel anyway.
+    var supportsPitch: Bool {
+        self != .fishAudio
+    }
+
+    /// Whether the channel can confirm a single voice id handed to it.
+    ///
+    /// Only Fish Audio exposes `GET /model/{id}`. A channel that cannot answer
+    /// "does this id exist" must not accept a hand-typed one: the mistake would
+    /// only surface at generation time, after the request was billed.
+    var supportsVoiceLookup: Bool {
+        self == .fishAudio
     }
 
     /// Credential kinds, as the command line spells them.
@@ -73,6 +96,7 @@ enum SpeechProviderOption: String, CaseIterable {
             case .senseAudio: return "SENSEAUDIO_API_KEY"
             case .miniMax:
                 return self == .subscription ? "MINIMAX_SUBSCRIPTION_KEY" : "MINIMAX_API_KEY"
+            case .fishAudio: return "FISH_API_KEY"
             }
         }
     }
