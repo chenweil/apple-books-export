@@ -163,7 +163,12 @@ impl FishAudioClient {
         let mut page = 1;
         loop {
             let page_result = self.list_models(&api_key, true, page).await?;
-            append_models(&mut voices, page_result.items, CatalogSourceType::Cloned, &api_key)?;
+            append_models(
+                &mut voices,
+                page_result.items,
+                CatalogSourceType::Cloned,
+                &api_key,
+            )?;
             if page_result.has_more != Some(true) || page >= MAX_OWN_PAGES {
                 break;
             }
@@ -171,7 +176,12 @@ impl FishAudioClient {
         }
 
         if let Ok(public) = self.list_models(&api_key, false, 1).await {
-            append_models(&mut voices, public.items, CatalogSourceType::System, &api_key)?;
+            append_models(
+                &mut voices,
+                public.items,
+                CatalogSourceType::System,
+                &api_key,
+            )?;
         }
 
         // 同一个模型 ID 可能同时出现在两段里；先到先得（自己的那一段优先）。
@@ -290,8 +300,12 @@ impl FishAudioClient {
             .bytes()
             .await
             .map_err(|_| ProviderError::Transport)?;
-        let audio_bytes =
-            parse_synthesis_response(status.as_u16(), content_type.as_deref(), &body, Some(&api_key))?;
+        let audio_bytes = parse_synthesis_response(
+            status.as_u16(),
+            content_type.as_deref(),
+            &body,
+            Some(&api_key),
+        )?;
 
         // 供应商不返回任何音频元数据：不替它声明采样率、声道或时长。
         // `DeclaredAudio` 对 None 不做比对，真实规格由本地 MP3 帧头校验。
@@ -340,8 +354,12 @@ pub fn classify_http_status(http_status: u16) -> Result<(), ProviderError> {
         status if status == StatusCode::FORBIDDEN.as_u16() => {
             Err(ProviderError::AuthenticationFailed)
         }
-        status if status == StatusCode::PAYMENT_REQUIRED.as_u16() => Err(ProviderError::QuotaExhausted),
-        status if status == StatusCode::TOO_MANY_REQUESTS.as_u16() => Err(ProviderError::RateLimited),
+        status if status == StatusCode::PAYMENT_REQUIRED.as_u16() => {
+            Err(ProviderError::QuotaExhausted)
+        }
+        status if status == StatusCode::TOO_MANY_REQUESTS.as_u16() => {
+            Err(ProviderError::RateLimited)
+        }
         200..=299 => Ok(()),
         _ => Err(ProviderError::ProviderFailed),
     }
@@ -517,7 +535,11 @@ fn is_usable_model(model: &FishModel) -> bool {
     if model.kind.as_deref().is_some_and(|kind| kind != "tts") {
         return false;
     }
-    if model.state.as_deref().is_some_and(|state| state != "trained") {
+    if model
+        .state
+        .as_deref()
+        .is_some_and(|state| state != "trained")
+    {
         return false;
     }
     if model.dmca_taken_down == Some(true) {
@@ -535,10 +557,7 @@ mod tests {
     use super::*;
 
     fn page_json(items: &str, has_more: bool) -> Vec<u8> {
-        format!(
-            r#"{{"total":1,"items":[{items}],"has_more":{has_more}}}"#
-        )
-        .into_bytes()
+        format!(r#"{{"total":1,"items":[{items}],"has_more":{has_more}}}"#).into_bytes()
     }
 
     fn model(id: &str, state: &str, kind: &str) -> String {
@@ -575,8 +594,14 @@ mod tests {
             Err(ProviderError::QuotaExhausted)
         );
         assert_eq!(classify_http_status(429), Err(ProviderError::RateLimited));
-        assert_eq!(classify_http_status(503), Err(ProviderError::ProviderFailed));
-        assert_eq!(classify_http_status(400), Err(ProviderError::ProviderFailed));
+        assert_eq!(
+            classify_http_status(503),
+            Err(ProviderError::ProviderFailed)
+        );
+        assert_eq!(
+            classify_http_status(400),
+            Err(ProviderError::ProviderFailed)
+        );
         assert_eq!(classify_http_status(200), Ok(()));
     }
 
@@ -630,7 +655,11 @@ mod tests {
         append_models(&mut voices, page.items, CatalogSourceType::Cloned, "unused")
             .expect("append");
 
-        assert_eq!(voices.len(), 1, "only the trained tts model is usable: {voices:?}");
+        assert_eq!(
+            voices.len(),
+            1,
+            "only the trained tts model is usable: {voices:?}"
+        );
         assert_eq!(voices[0].voice_id, "trained-voice");
         assert_eq!(voices[0].voice_name, "音色 trained-voice");
         assert_eq!(voices[0].description, vec!["中文".to_string()]);

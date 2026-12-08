@@ -172,7 +172,10 @@ impl SpeechStore {
     ///
     /// 文件缺失、损坏或属于别的 provider 时返回空列表：这些条目是用户手填的，
     /// 丢了可以重新加，而一个手写文件不应让每一次目录读取 / 语音生成都失败。
-    pub fn load_custom_voices(&self, provider: &str) -> Result<Vec<CatalogVoice>, SpeechStoreError> {
+    pub fn load_custom_voices(
+        &self,
+        provider: &str,
+    ) -> Result<Vec<CatalogVoice>, SpeechStoreError> {
         let path = self.custom_voice_path(provider);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -209,12 +212,11 @@ impl SpeechStore {
             provider: provider.to_string(),
             voices: voices.to_vec(),
         };
-        let mut json = serde_json::to_string_pretty(&file).map_err(|error| {
-            SpeechStoreError::Unavailable {
+        let mut json =
+            serde_json::to_string_pretty(&file).map_err(|error| SpeechStoreError::Unavailable {
                 path: directory.clone(),
                 message: format!("could not serialize the custom voice list: {error}"),
-            }
-        })?;
+            })?;
         json.push('\n');
         write_synced(&temporary, json.as_bytes())
             .map_err(|error| SpeechStoreError::unavailable(&temporary, error))?;

@@ -339,7 +339,6 @@ pub struct SynthesisResponse {
     pub audio_bitrate: Option<u32>,
 }
 
-
 /// 供应商失败刻意保持粗粒度：诊断信息不得回显 Authorization 头或不受信的响应体。
 #[derive(Debug)]
 pub enum VoiceCatalogError {
@@ -387,7 +386,6 @@ impl std::fmt::Display for VoiceCatalogError {
         }
     }
 }
-
 
 #[derive(Debug)]
 pub struct VoiceCatalogOutcome {
@@ -523,8 +521,14 @@ mod tests {
         for provider in SUPPORTED_PROVIDERS {
             assert_eq!(SpeechProvider::parse(provider.as_str()), Some(*provider));
         }
-        assert_eq!(SpeechProvider::parse("  MiniMax "), Some(SpeechProvider::MiniMax));
-        assert_eq!(SpeechProvider::parse("SENSEAUDIO"), Some(SpeechProvider::SenseAudio));
+        assert_eq!(
+            SpeechProvider::parse("  MiniMax "),
+            Some(SpeechProvider::MiniMax)
+        );
+        assert_eq!(
+            SpeechProvider::parse("SENSEAUDIO"),
+            Some(SpeechProvider::SenseAudio)
+        );
         assert_eq!(SpeechProvider::parse("elevenlabs"), None);
         assert_eq!(SpeechProvider::parse(""), None);
     }
@@ -538,7 +542,11 @@ mod tests {
         let total = names.len();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), total, "provider default key env names must not collide");
+        assert_eq!(
+            names.len(),
+            total,
+            "provider default key env names must not collide"
+        );
     }
 
     #[test]
@@ -549,8 +557,14 @@ mod tests {
             CredentialKind::Subscription.default_api_key_env()
         );
         assert_eq!(CredentialKind::default(), CredentialKind::ApiPoints);
-        assert_eq!(CredentialKind::parse("subscription"), Some(CredentialKind::Subscription));
-        assert_eq!(CredentialKind::parse("API_POINTS"), Some(CredentialKind::ApiPoints));
+        assert_eq!(
+            CredentialKind::parse("subscription"),
+            Some(CredentialKind::Subscription)
+        );
+        assert_eq!(
+            CredentialKind::parse("API_POINTS"),
+            Some(CredentialKind::ApiPoints)
+        );
         assert_eq!(CredentialKind::parse("prepaid"), None);
     }
 
@@ -868,7 +882,6 @@ mod tests {
     }
 
     #[test]
-    
     #[test]
     fn timestamps_for_machine_warnings_are_stable() {
         assert_eq!(
@@ -876,5 +889,4 @@ mod tests {
             "2026-09-11T12:00:00.123+00:00"
         );
     }
-
 }

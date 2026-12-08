@@ -13,9 +13,9 @@ pub mod fishaudio;
 pub mod generate;
 pub mod machine;
 pub mod minimax;
-pub mod provider;
 pub mod play;
 pub mod profile;
+pub mod provider;
 pub mod rehydrate;
 pub mod senseaudio;
 pub mod store;
@@ -46,6 +46,9 @@ pub use export::{
     SpeechExportManifest, AUDIO_SUBDIRECTORY, EXPORT_LOCATOR_SCHEMA_VERSION, SHORT_FINGERPRINT_LEN,
     SPEECH_EXPORT_MANIFEST_SCHEMA_VERSION,
 };
+pub use fishaudio::{
+    FishAudioClient, FishAudioSynthesisRequest, FISH_API_BASE_URL_ENV, FISH_DEFAULT_BASE_URL,
+};
 pub use generate::{
     generate_clip, normalize_recorded_failure_code, to_adapter_request, GenerateOutcome,
     GenerationError, GenerationInput, GenerationOverrides, GenerationRequest, SpeechClipSource,
@@ -53,30 +56,28 @@ pub use generate::{
 };
 pub use machine::{
     is_stable_speech_error_code, CustomVoiceDto, CustomVoiceReceipt, CustomVoiceResponse,
-    SpeechCacheClearReceipt, SpeechCacheClearResponse,
-    SpeechCacheStatusReceipt, SpeechCacheStatusResponse, SpeechGenerateReceipt,
-    SpeechGenerateResponse, SpeechHistoryClearReceipt, SpeechHistoryClearResponse,
-    SpeechPlayReceipt, SpeechPlayResponse, SpeechProfileDto, SpeechProfileResponse,
-    VoiceCatalogReceipt, VoiceCatalogResponse, VoiceCatalogVoiceDto, STABLE_SPEECH_ERROR_CODES,
-};
-pub use play::{
-    play_clip, AfplayPlayer, AudioPlayer, NeverPlayer, PlayError, PlayMode, PlayOutcome,
-    PlayRequest, PlaybackSource,
+    SpeechCacheClearReceipt, SpeechCacheClearResponse, SpeechCacheStatusReceipt,
+    SpeechCacheStatusResponse, SpeechGenerateReceipt, SpeechGenerateResponse,
+    SpeechHistoryClearReceipt, SpeechHistoryClearResponse, SpeechPlayReceipt, SpeechPlayResponse,
+    SpeechProfileDto, SpeechProfileResponse, VoiceCatalogReceipt, VoiceCatalogResponse,
+    VoiceCatalogVoiceDto, STABLE_SPEECH_ERROR_CODES,
 };
 pub use minimax::{
     classify_base_resp as classify_minimax_base_resp, MinimaxClient, MinimaxSynthesisRequest,
     MINIMAX_API_BASE_URL_ENV, MINIMAX_DEFAULT_BASE_URL,
 };
-pub use fishaudio::{
-    FishAudioClient, FishAudioSynthesisRequest, FISH_API_BASE_URL_ENV, FISH_DEFAULT_BASE_URL,
+pub use play::{
+    play_clip, AfplayPlayer, AudioPlayer, NeverPlayer, PlayError, PlayMode, PlayOutcome,
+    PlayRequest, PlaybackSource,
 };
 pub use profile::{
     resolve_generation_profile, AudioSettings, Hundredths, ProfileDraft, ProfileError,
-    ProfileErrorReason, ProfileVerification, VerificationStatus, VoiceProfile,
-    DEFAULT_API_KEY_ENV, DEFAULT_API_KEY_ENV_FISH, DEFAULT_API_KEY_ENV_MINIMAX,
-    DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION, DEFAULT_MODEL, DEFAULT_MODEL_FISH,
-    DEFAULT_VOICE_ID, DEFAULT_VOICE_ID_FISH, FISH_PROVIDER, MINIMAX_PROVIDER, SENSEAUDIO_PROVIDER,
+    ProfileErrorReason, ProfileVerification, VerificationStatus, VoiceProfile, DEFAULT_API_KEY_ENV,
+    DEFAULT_API_KEY_ENV_FISH, DEFAULT_API_KEY_ENV_MINIMAX,
+    DEFAULT_API_KEY_ENV_MINIMAX_SUBSCRIPTION, DEFAULT_MODEL, DEFAULT_MODEL_FISH, DEFAULT_VOICE_ID,
+    DEFAULT_VOICE_ID_FISH, FISH_PROVIDER, MINIMAX_PROVIDER, SENSEAUDIO_PROVIDER,
 };
+pub use provider::load_or_refresh_voice_catalog;
 pub use provider::{
     CachedVoiceCatalogSource, CredentialKind, ProviderError, SpeechProvider, SynthesisResponse,
     VoiceCatalogError, VoiceCatalogOutcome, VoiceLookup, SUPPORTED_PROVIDERS,
@@ -85,7 +86,6 @@ pub use rehydrate::{
     find_verified_exported_clip, ExportCandidateOrigin, ExportLookup, ExportRejection,
     ExportedBookIdentity, ExportedClipQuery, VerifiedExportedClip,
 };
-pub use provider::load_or_refresh_voice_catalog;
 pub use senseaudio::{
     SenseAudioClient, SynthesisRequest, SENSEAUDIO_API_BASE_URL_ENV, SENSEAUDIO_DEFAULT_BASE_URL,
 };
@@ -147,22 +147,28 @@ impl SpeechAdapter {
         let api_key_env = config.api_key_env.clone();
         let inner = match SpeechProvider::parse(&config.profile.provider) {
             Some(SpeechProvider::SenseAudio) => AdapterInner::SenseAudio {
-                catalog: SenseAudioClient::from_environment(&api_key_env)
-                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
-                synthesis: SenseAudioClient::from_environment(&api_key_env)
-                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+                catalog: SenseAudioClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
+                synthesis: SenseAudioClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
             },
             Some(SpeechProvider::MiniMax) => AdapterInner::MiniMax {
-                catalog: MinimaxClient::from_environment(&api_key_env)
-                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
-                synthesis: MinimaxClient::from_environment(&api_key_env)
-                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+                catalog: MinimaxClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
+                synthesis: MinimaxClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
             },
             Some(SpeechProvider::FishAudio) => AdapterInner::FishAudio {
-                catalog: FishAudioClient::from_environment(&api_key_env)
-                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
-                synthesis: FishAudioClient::from_environment(&api_key_env)
-                    .map_err(|error| SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error)))?,
+                catalog: FishAudioClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
+                synthesis: FishAudioClient::from_environment(&api_key_env).map_err(|error| {
+                    SpeechError::VoiceCatalog(VoiceCatalogError::Provider(error))
+                })?,
             },
             None => {
                 // 配置校验已经拦过未知 provider；到这里说明配置被绕过或被手工改坏。
@@ -221,7 +227,10 @@ impl SpeechAdapter {
     }
 
     /// 按 ID 查询单个音色。只有能单个查询的渠道会真的发请求。
-    pub async fn fetch_voice(&self, voice_id: &str) -> Result<provider::VoiceLookup, ProviderError> {
+    pub async fn fetch_voice(
+        &self,
+        voice_id: &str,
+    ) -> Result<provider::VoiceLookup, ProviderError> {
         match &self.inner {
             AdapterInner::FishAudio { catalog, .. } => catalog.fetch_voice(voice_id).await,
             _ => Ok(provider::VoiceLookup::Unsupported),
@@ -454,8 +463,9 @@ pub fn set_profile(
     // 凭证先于 API Key 环境变量名决定：换了渠道或换了钱包，就必须换读哪个环境变量，
     // 否则会拿着 SenseAudio 的环境变量名去调 MiniMax，得到一个毫无线索的 401。
     let credential = match draft.credential.as_deref() {
-        Some(raw) => profile::resolve_credential(&profile.provider, raw)
-            .map_err(SpeechError::Profile)?,
+        Some(raw) => {
+            profile::resolve_credential(&profile.provider, raw).map_err(SpeechError::Profile)?
+        }
         None => {
             let provider = SpeechProvider::parse(&profile.provider);
             if provider.is_some_and(|provider| provider.supports_credential_selection()) {
@@ -476,9 +486,12 @@ pub fn set_profile(
         // 变量名是他的选择，自动覆盖会让一次普通的计费方式切换静默改变密钥来源；
         // 反过来，换渠道时带着上一家的默认变量名去调新供应商只会得到一个指向错误
         // 变量的 401，所以那一种情况必须跟着换。
-        None if provider_changed || (credential != current.credential
-            && current.api_key_env == default_key_env_for(&current))
-        => default_key_env(SpeechProvider::parse(&profile.provider), credential),
+        None if provider_changed
+            || (credential != current.credential
+                && current.api_key_env == default_key_env_for(&current)) =>
+        {
+            default_key_env(SpeechProvider::parse(&profile.provider), credential)
+        }
         None => current.api_key_env.clone(),
     };
 

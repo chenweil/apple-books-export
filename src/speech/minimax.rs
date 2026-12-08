@@ -460,7 +460,10 @@ mod tests {
         let response =
             parse_synthesis_response(200, &body(ok_synthesis("494433")), None).expect("success");
         assert_eq!(response.audio_bytes, b"ID3");
-        assert_eq!(response.trace_id.as_deref(), Some("01b8bf9bb7433cc75c18eee6cfa8fe21"));
+        assert_eq!(
+            response.trace_id.as_deref(),
+            Some("01b8bf9bb7433cc75c18eee6cfa8fe21")
+        );
         assert_eq!(response.usage_characters, Some(26));
         assert_eq!(response.audio_length, Some(9900));
         assert_eq!(response.audio_sample_rate, Some(32000));
@@ -484,8 +487,7 @@ mod tests {
             let payload = serde_json::json!({
                 "base_resp": { "status_code": code, "status_msg": "denied" }
             });
-            let error =
-                parse_synthesis_response(200, &body(payload), None).expect_err("must fail");
+            let error = parse_synthesis_response(200, &body(payload), None).expect_err("must fail");
             assert_eq!(error, expected, "base_resp {code}");
         }
     }
@@ -509,7 +511,9 @@ mod tests {
         // 供应商把 key 原样回显在错误信息里：此时即使 base_resp 正常也必须整体拒绝，
         // 否则这份响应会被当成成功结果缓存下来。
         let payload = ok_synthesis("494433");
-        let payload = payload.to_string().replace("01b8bf9bb7433cc75c18eee6cfa8fe21", SECRET);
+        let payload = payload
+            .to_string()
+            .replace("01b8bf9bb7433cc75c18eee6cfa8fe21", SECRET);
         assert!(payload.contains(SECRET));
         let error =
             parse_synthesis_response(200, payload.as_bytes(), Some(SECRET)).expect_err("leak");
@@ -611,7 +615,8 @@ mod tests {
 
     #[test]
     fn client_construction_never_requires_the_key_to_be_present() {
-        let client = MinimaxClient::new("https://example.invalid/", "TOTALLY_UNSET_KEY").expect("client");
+        let client =
+            MinimaxClient::new("https://example.invalid/", "TOTALLY_UNSET_KEY").expect("client");
         assert!(format!("{client:?}").contains("example.invalid"));
         assert!(!format!("{client:?}").contains("Bearer"));
         assert!(MinimaxClient::new("", "K").is_err());

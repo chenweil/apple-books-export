@@ -12,7 +12,9 @@ permissions:
 jobs:
   rust:
     name: Rust contracts
-    runs-on: macos-14
+    # macos-14 于 2026-11-02 退役：留着它时 job 会被直接 cancelled，注解是
+    # "The configuration 'macos-14-arm64-us-default' is not supported"。
+    runs-on: macos-15
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -76,7 +78,9 @@ jobs:
 
   appkit:
     name: AppKit contracts
-    runs-on: macos-14
+    # macos-14 于 2026-11-02 退役：留着它时 job 会被直接 cancelled，注解是
+    # "The configuration 'macos-14-arm64-us-default' is not supported"。
+    runs-on: macos-15
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

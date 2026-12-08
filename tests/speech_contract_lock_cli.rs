@@ -1173,13 +1173,7 @@ fn the_documented_stable_error_codes_are_all_reachable_through_the_cli() {
 
     let mut command = fixture.command();
     command
-        .args([
-            "speech",
-            "voices",
-            "--provider",
-            "minimax",
-            "--json",
-        ])
+        .args(["speech", "voices", "--provider", "minimax", "--json"])
         .env("MINIMAX_API_BASE_URL", &quota_provider.url)
         .env("MINIMAX_API_KEY", TEST_KEY);
     let quota = failed(&command.output().expect("run CLI"));
@@ -1291,7 +1285,10 @@ fn the_profile_receipt_publishes_both_the_provider_and_the_credential_kind() {
 
         // 回执只给环境变量名，绝不给密钥值。
         let text = serde_json::to_string(&value).expect("serialize receipt");
-        assert!(!text.contains(TEST_KEY), "the profile receipt leaked the API key");
+        assert!(
+            !text.contains(TEST_KEY),
+            "the profile receipt leaked the API key"
+        );
         assert!(
             !text.contains("Bearer "),
             "the profile receipt must not carry authorization material"

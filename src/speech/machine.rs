@@ -886,7 +886,11 @@ pub fn voice_import_unsupported(provider: &str) -> MachineError {
 ///
 /// 信封里没有 `provider` 字段时什么也不做（例如 `unsupported_provider` 这类错误）。
 pub fn with_provider(mut error: MachineError, provider: &str) -> MachineError {
-    if let Some(details) = error.details.as_mut().and_then(|value| value.as_object_mut()) {
+    if let Some(details) = error
+        .details
+        .as_mut()
+        .and_then(|value| value.as_object_mut())
+    {
         if details.contains_key("provider") {
             details.insert("provider".to_string(), json!(provider));
         }

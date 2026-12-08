@@ -178,7 +178,11 @@ const VALUE_PREVIEW_CHARS: usize = 64;
 
 impl ProfileError {
     /// 构造一个结构化校验错误。
-    pub(crate) fn new(field: Option<&'static str>, reason: ProfileErrorReason, value: Option<&str>) -> Self {
+    pub(crate) fn new(
+        field: Option<&'static str>,
+        reason: ProfileErrorReason,
+        value: Option<&str>,
+    ) -> Self {
         Self {
             field,
             reason,
@@ -678,10 +682,7 @@ pub struct ProfileDraft {
 ///
 /// 单独抽出来是因为这条规则必须**在联网和落盘之前**生效：SenseAudio 只有一个 Bearer 头，
 /// 静默接受 `--credential subscription` 会让用户以为配额切换了，实际毫无作用。
-pub fn resolve_credential(
-    provider: &str,
-    raw: &str,
-) -> ProfileResult<CredentialKind> {
+pub fn resolve_credential(provider: &str, raw: &str) -> ProfileResult<CredentialKind> {
     const FIELD: &'static str = "credential";
     let speech_provider = SpeechProvider::parse(provider);
     let kind = CredentialKind::parse(raw).ok_or_else(|| {
@@ -691,7 +692,8 @@ pub fn resolve_credential(
             Some(raw),
         )
     })?;
-    let supported = speech_provider.is_some_and(|provider| provider.supports_credential_selection());
+    let supported =
+        speech_provider.is_some_and(|provider| provider.supports_credential_selection());
     if !supported {
         return Err(ProfileError::new(
             Some(FIELD),
@@ -1266,8 +1268,8 @@ mod multi_provider_tests {
     #[test]
     fn switching_provider_resets_the_model_instead_of_carrying_the_old_one() {
         // 带着上一家的模型名发请求，供应商只会回一句「不认识这个 model」，错误指向错误的地方。
-        let resolved =
-            resolve_profile(&VoiceProfile::default(), &draft_with_provider("minimax")).expect("switch");
+        let resolved = resolve_profile(&VoiceProfile::default(), &draft_with_provider("minimax"))
+            .expect("switch");
         assert_eq!(resolved.provider, MINIMAX_PROVIDER);
         assert_eq!(resolved.model, "speech-2.8-hd");
     }

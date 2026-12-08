@@ -35,7 +35,8 @@ jobs:
         include:
           # macOS Apple Silicon (M1/M2/M3)
           - target: aarch64-apple-darwin
-            os: macos-14
+            # macos-14 于 2026-11-02 退役，与 macos-13 同类：job 不会被拒，只会永远排队或用不了。
+            os: macos-15
             label: macos-arm64
             binary_name: apple-books-exporter-aarch64-apple-darwin
           # macOS Intel

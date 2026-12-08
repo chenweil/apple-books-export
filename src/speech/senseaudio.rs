@@ -414,8 +414,8 @@ struct BaseResponse {
 mod tests {
     use super::*;
     use crate::speech::catalog::CatalogAvailability;
-    use crate::speech::provider::{CachedVoiceCatalogSource, load_or_refresh_voice_catalog};
     use crate::speech::profile::SENSEAUDIO_PROVIDER;
+    use crate::speech::provider::{load_or_refresh_voice_catalog, CachedVoiceCatalogSource};
     use crate::speech::CATALOG_FRESHNESS_HOURS;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},

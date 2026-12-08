@@ -1341,10 +1341,9 @@ async fn cmd_speech_voices(
 async fn cmd_speech_voice(command: SpeechVoiceCommands) -> anyhow::Result<()> {
     match command {
         SpeechVoiceCommands::List { provider, json } => {
-            let result = speech_store()
-                .and_then(|store| {
-                    speech::list_custom_voices(&store, &configured_provider_label(provider.as_deref()))
-                });
+            let result = speech_store().and_then(|store| {
+                speech::list_custom_voices(&store, &configured_provider_label(provider.as_deref()))
+            });
             report_custom_voices(json, "voice_list", result)
         }
         SpeechVoiceCommands::Remove {
@@ -1447,9 +1446,8 @@ fn speech_adapter_for(
     let store = speech_store()?;
     let mut config = store.load_config().map_err(SpeechError::Storage)?;
     if let Some(raw) = provider_override {
-        let provider = speech::SpeechProvider::parse(raw).ok_or_else(|| {
-            SpeechError::Profile(speech::ProfileError::unsupported_provider(raw))
-        })?;
+        let provider = speech::SpeechProvider::parse(raw)
+            .ok_or_else(|| SpeechError::Profile(speech::ProfileError::unsupported_provider(raw)))?;
         config.profile.provider = provider.as_str().to_string();
         config.credential = provider.default_credential();
         config.api_key_env = provider
@@ -1470,9 +1468,7 @@ async fn load_speech_voice_catalog(
     // 只读覆盖：不写回配置，只让这一次查询走另一个 provider 的适配器与默认密钥名。
     if let Some(raw) = provider_override {
         let provider = speech::SpeechProvider::parse(raw).ok_or_else(|| {
-            SpeechError::Profile(
-                speech::profile::ProfileError::unsupported_provider(raw),
-            )
+            SpeechError::Profile(speech::profile::ProfileError::unsupported_provider(raw))
         })?;
         config.profile.provider = provider.as_str().to_string();
         // 没指定计费方式时按该 provider 的默认值取密钥名；指定了就按指定的取，

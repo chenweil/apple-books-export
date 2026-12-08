@@ -97,10 +97,8 @@ impl PythonMockProvider {
     }
 
     fn summary(&self) -> Value {
-        serde_json::from_str(
-            &fs::read_to_string(&self.summary_path).expect("mock request summary"),
-        )
-        .expect("summary is JSON")
+        serde_json::from_str(&fs::read_to_string(&self.summary_path).expect("mock request summary"))
+            .expect("summary is JSON")
     }
 
     fn catalog_requests(&self) -> Vec<Value> {
@@ -360,7 +358,10 @@ fn the_catalog_combines_own_voices_with_the_public_library() {
         .filter_map(|voice| voice["voice_id"].as_str())
         .collect();
 
-    assert!(ids.contains(&DEFAULT_VOICE_ID), "own voice missing: {ids:?}");
+    assert!(
+        ids.contains(&DEFAULT_VOICE_ID),
+        "own voice missing: {ids:?}"
+    );
     assert!(ids.contains(&OWN_VOICE_ID), "own voice missing: {ids:?}");
     assert!(
         ids.contains(&PUBLIC_VOICE_ID),
@@ -389,7 +390,9 @@ fn the_catalog_combines_own_voices_with_the_public_library() {
     assert_eq!(requests[0]["self"], true);
     assert_eq!(requests[1]["self"], false);
     assert_eq!(requests[0]["page_size"], "100");
-    assert!(requests.iter().all(|request| request["authorization_valid"] == true));
+    assert!(requests
+        .iter()
+        .all(|request| request["authorization_valid"] == true));
 }
 
 #[test]
@@ -561,7 +564,10 @@ fn an_unauthorized_request_is_a_stable_authentication_failure() {
     ));
 
     assert_eq!(rejected["error"]["code"], "SPEECH_AUTH_FAILED");
-    assert_eq!(rejected["error"]["details"]["reason"], "authentication_failed");
+    assert_eq!(
+        rejected["error"]["details"]["reason"],
+        "authentication_failed"
+    );
     let text = rejected.to_string();
     assert!(
         !text.contains("wrong-key") && !text.contains(TEST_KEY),
@@ -694,7 +700,14 @@ fn a_custom_voice_can_be_added_by_id_and_survives_a_refresh() {
 
     // 刷新目录会整个替换缓存；自定义条目不能因此消失。
     let refreshed = succeeded(&fixture.run_with(
-        &["speech", "voices", "--provider", "fishaudio", "--refresh", "--json"],
+        &[
+            "speech",
+            "voices",
+            "--provider",
+            "fishaudio",
+            "--refresh",
+            "--json",
+        ],
         &provider,
         Some(TEST_KEY),
     ));
@@ -788,7 +801,12 @@ fn removing_a_custom_voice_takes_it_out_of_the_catalog() {
     ));
     // 不加 --name：名字来自供应商返回的标题。
     let listed = succeeded(&fixture.run(&[
-        "speech", "voice", "list", "--provider", "fishaudio", "--json",
+        "speech",
+        "voice",
+        "list",
+        "--provider",
+        "fishaudio",
+        "--json",
     ]));
     assert_eq!(
         listed["receipt"]["voices"][0]["voice_name"],
@@ -811,7 +829,14 @@ fn removing_a_custom_voice_takes_it_out_of_the_catalog() {
     );
 
     let voices = succeeded(&fixture.run_with(
-        &["speech", "voices", "--provider", "fishaudio", "--refresh", "--json"],
+        &[
+            "speech",
+            "voices",
+            "--provider",
+            "fishaudio",
+            "--refresh",
+            "--json",
+        ],
         &provider,
         Some(TEST_KEY),
     ));
@@ -844,11 +869,10 @@ fn a_channel_that_cannot_look_up_one_voice_refuses_to_add_one() {
         Some(TEST_KEY),
     ));
 
+    assert_eq!(rejected["error"]["code"], "SPEECH_VOICE_IMPORT_UNSUPPORTED");
     assert_eq!(
-        rejected["error"]["code"], "SPEECH_VOICE_IMPORT_UNSUPPORTED"
-    );
-    assert_eq!(
-        rejected["error"]["details"]["reason"], "voice_import_unsupported"
+        rejected["error"]["details"]["reason"],
+        "voice_import_unsupported"
     );
     assert!(
         provider.received_no_requests(),
