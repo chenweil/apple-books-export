@@ -4,7 +4,7 @@
 自 `v0.3.4` 起，Rust CLI 与 AppKit GUI 在同一个 Release 中发布，共用
 `Cargo.toml` 的版本号。
 
-## Unreleased
+## v0.3.7 - 2026-12-10
 
 ### 分享卡片背景图：可用 MiniMax-H3-Image 生成
 

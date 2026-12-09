@@ -111,7 +111,7 @@ binary，也不调用 AI。
 见 [Releases](https://github.com/chenweil/apple-books-export/releases)：
 
 ```bash
-VERSION=0.3.6   # 换成 Release 里的实际版本号
+VERSION=0.3.7   # 换成 Release 里的实际版本号
 DMG=~/Downloads/Books-Exporter-${VERSION}-unsigned.dmg
 
 # 1. 挂载并拷入 Applications
@@ -266,7 +266,7 @@ clip——改了音色或任一音调参数就是另一条、另一次计费—�
 
 ```bash
 # tag 版本号必须与 Cargo.toml 的 version 完全一致
-git tag v0.3.6 && git push --tags
+git tag v0.3.7 && git push --tags
 ```
 
 流水线**在任何构建之前**先校验 tag 与 `Cargo.toml` 是否一致，不一致直接失败。
