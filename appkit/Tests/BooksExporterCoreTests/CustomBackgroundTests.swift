@@ -255,6 +255,41 @@ final class CustomBackgroundTests: XCTestCase {
         XCTAssertTrue(result.meetsContract, "上限内应达标，实际 \(result.minContrast)")
     }
 
+    func testAttributionColorIsMeasuredOnItsOwnRegion() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe4444cafe4444"
+        try writeBackground(id: id, color: NSColor(calibratedWhite: 0.93, alpha: 1), in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let template = service.customBackgroundTemplate(for: makeBackground(id: id, scrim: 0))
+        // 正文深字达标，归属行用中灰则在浅纸上读不清。
+        let result = service.recolor(
+            template,
+            textMode: .dark,
+            attributionMode: .custom(ShareCardColor(hexString: "#8A8A8A")!)
+        )
+
+        XCTAssertTrue(result.meetsContract, "正文应达标")
+        XCTAssertFalse(result.attributionMeetsContract, "中灰归属行在浅纸上达不到 4.5，必须报出来")
+        XCTAssertLessThan(result.attributionContrast, result.minContrast)
+    }
+
+    func testAttributionFollowingPrimaryKeepsOneColor() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe5555cafe5555"
+        try writeBackground(id: id, color: NSColor(calibratedWhite: 0.93, alpha: 1), in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let template = service.customBackgroundTemplate(for: makeBackground(id: id, scrim: 0))
+        let result = service.recolor(template, textMode: .dark, attributionMode: nil)
+
+        XCTAssertEqual(result.template.primaryTextColor, result.template.attributionColor)
+        XCTAssertTrue(result.attributionMeetsContract)
+        XCTAssertGreaterThan(result.attributionContrast, 0)
+    }
+
     func testAutomaticModeKeepsTheMeasuredScrim() throws {
         let home = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -268,6 +303,68 @@ final class CustomBackgroundTests: XCTestCase {
         XCTAssertEqual(result.template.scrim, 0.2, "自动档不应改动生成时测出的蒙层")
         XCTAssertEqual(result.template.primaryTextColor, ShareCardColor(hexString: "#141414"))
         XCTAssertTrue(result.measured)
+    }
+
+    func testASavedThemeRoundTripsThroughStorage() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe6666cafe6666"
+        try writeBackground(id: id, color: NSColor(calibratedWhite: 0.93, alpha: 1), in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let base = service.customBackgroundTemplate(for: makeBackground(id: id, scrim: 0))
+        let recolored = service.recolor(
+            base,
+            textMode: .custom(ShareCardColor(hexString: "#223344")!),
+            attributionMode: .custom(ShareCardColor(hexString: "#556677")!)
+        )
+
+        let saved = try XCTUnwrap(
+            SavedShareCardTheme.from(template: recolored.template, name: "我的纸纹")
+        )
+        XCTAssertEqual(saved.customBackgroundID, id)
+        XCTAssertNil(saved.bundledTheme)
+        XCTAssertEqual(saved.scrim, recolored.template.scrim)
+
+        try service.saveSavedThemes([saved])
+        XCTAssertEqual(service.loadSavedThemes(), [saved])
+
+        let restored = service.template(for: saved)
+        XCTAssertEqual(restored.primaryTextColor, ShareCardColor(hexString: "#223344"))
+        XCTAssertEqual(restored.attributionColor, ShareCardColor(hexString: "#556677"))
+        XCTAssertEqual(restored.scrim, saved.scrim)
+        XCTAssertEqual(restored.customBackgroundID, id)
+        XCTAssertEqual(restored.id, "saved:\(saved.id)")
+    }
+
+    func testASavedBundledThemeKeepsThatThemesSafeAreas() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let service = ShareCardService(homeDirectory: home)
+
+        let base = service.template(for: .collagePaper)
+        let saved = try XCTUnwrap(SavedShareCardTheme.from(template: base, name: "拼贴"))
+        XCTAssertEqual(saved.bundledTheme, ShareCardTheme.collagePaper.rawValue)
+        XCTAssertNil(saved.customBackgroundID)
+
+        let restored = service.template(for: saved)
+        XCTAssertEqual(restored.textSafeArea, base.textSafeArea)
+        XCTAssertEqual(restored.noteArea, base.noteArea)
+        XCTAssertEqual(restored.theme, .collagePaper)
+        XCTAssertNil(restored.customBackgroundID)
+    }
+
+    func testAThemeFileThatIsGarbageLoadsAsEmpty() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let service = ShareCardService(homeDirectory: home)
+        let url = service.savedThemesURL()
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("not json".utf8).write(to: url)
+        XCTAssertEqual(service.loadSavedThemes(), [])
     }
 
     private func makeTemporaryDirectory() throws -> URL {

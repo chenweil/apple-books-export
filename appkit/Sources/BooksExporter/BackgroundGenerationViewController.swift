@@ -47,6 +47,10 @@ final class BackgroundGenerationViewController: NSViewController {
         self.service = service
         self.onGenerated = onGenerated
         super.init(nibName: nil, bundle: nil)
+        // 必须显式声明尺寸：presentAsSheet 用 preferredContentSize（没有就退到 fittingSize）
+        // 决定窗口大小，而视图是按 620×560 布局的。两者不一致时窗口会把底部裁掉，
+        // 表现就是「看不到提示词框，也找不到关闭按钮」。
+        preferredContentSize = NSSize(width: 620, height: 560)
     }
 
     @available(*, unavailable)

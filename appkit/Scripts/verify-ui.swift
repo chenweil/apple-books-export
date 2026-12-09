@@ -2506,7 +2506,9 @@ enum VerifyLayout {
             check("背景来源有分段控件", false, "找不到 share-card-background-section")
             return
         }
-        check("背景来源有两个分段", control.segmentCount == 2, "段数=\(control.segmentCount)")
+        check("背景来源有三个分段", control.segmentCount == 3, "段数=\(control.segmentCount)")
+        check("第三段是我的主题", control.label(forSegment: 2) == "我的主题",
+              "标签=\(control.label(forSegment: 2))")
 
         let scrollViewsBefore = scrollViews(in: editor.view)
         let themeScrollView = scrollViewsBefore.first { scrollView in
@@ -2547,6 +2549,22 @@ enum VerifyLayout {
         check("切换后滚动边界仍固定",
               (panelFrameAfter?.height ?? 999) <= 126.5,
               "面板=\(String(describing: panelFrameAfter))")
+
+        // 我的主题段：空库时给提示，存为主题的入口始终可见。
+        control.selectedSegment = 2
+        invoke(control)
+        editor.view.layoutSubtreeIfNeeded()
+        let saveTheme = view(named: "share-card-save-theme", in: editor.view) as? NSButton
+        check("存为主题的按钮常驻可见", saveTheme != nil && !insideScrollView(saveTheme!),
+              "按钮=\(String(describing: saveTheme?.title))")
+        let savedButtons = buttons(in: editor.view).filter {
+            $0.identifier?.rawValue.hasPrefix("share-card-saved-theme-") == true
+        }
+        check("我的主题段不混入背景缩略图",
+              buttons(in: editor.view).filter {
+                  $0.identifier?.rawValue.hasPrefix("share-card-custom-") == true
+              }.isEmpty,
+              "自定义背景按钮数应为 0，实际 \(savedButtons.count) 个已存主题")
 
         control.selectedSegment = 0
         invoke(control)

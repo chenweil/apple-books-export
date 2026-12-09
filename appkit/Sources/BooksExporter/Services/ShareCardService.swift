@@ -264,10 +264,15 @@ public enum ShareCardTextColorMode: Equatable {
 /// 换色结果。`minContrast` 是三个安全区里最差的那个值。
 public struct ShareCardRecolorResult: Equatable {
     public let template: ShareCardTemplate
+    /// 正文与笔记（正文安全区 + 笔记区）里最差的对比度。
     public let minContrast: Double
+    /// 归属行（书名 · 作者）的对比度。与正文同色时与 `minContrast` 的取值来源不同，
+    /// 因为归属行有自己的区域。
+    public let attributionContrast: Double
     /// 是否真的测到了对比度。背景图缺失时为 false——这时不能声称「对比度不足」。
     public let measured: Bool
     public let meetsContract: Bool
+    public let attributionMeetsContract: Bool
     public let isHeavyScrim: Bool
 }
 
@@ -906,41 +911,60 @@ public final class ShareCardService {
     /// 与 Rust 侧分析器同一套规则：16px 瓦片的平均亮度、WCAG 对比度、0.05 步长、
     /// 上限 0.6，蒙层往文字色的反方向推。区别只是这里在用户的显式选择上重算，而不是在
     /// 生成时测一次。
+    /// 只改正文色；归属行跟随正文（旧行为）。
     public func recolor(
         _ template: ShareCardTemplate,
         mode: ShareCardTextColorMode
     ) -> ShareCardRecolorResult {
-        let color: ShareCardColor
-        switch mode {
-        case .automatic:
-            color = template.primaryTextColor
-        case .dark:
-            color = ShareCardColor(red: 0.11, green: 0.11, blue: 0.11)
-        case .light:
-            color = ShareCardColor(red: 0.98, green: 0.98, blue: 0.98)
-        case .custom(let custom):
-            color = custom
-        }
+        recolor(template, textMode: mode, attributionMode: nil)
+    }
+
+    /// 正文与归属行分别取色。
+    ///
+    /// `attributionMode` 为 nil 表示归属行跟随正文。两者分别测量：归属行有自己的安全区，
+    /// 同一套蒙层下浅一档的颜色可能在正文区达标、在归属区不达标。
+    public func recolor(
+        _ template: ShareCardTemplate,
+        textMode: ShareCardTextColorMode,
+        attributionMode: ShareCardTextColorMode?
+    ) -> ShareCardRecolorResult {
+        let color = resolve(textMode, fallback: template.primaryTextColor)
+        let attributionColor = attributionMode.map {
+            resolve($0, fallback: template.attributionColor)
+        } ?? color
 
         var scrim = template.scrim
         var contrast = 0.0
-        var measured = false
-        if let tiles = panelTileLuminances(for: template) {
-            measured = true
-            if case .automatic = mode {
-                contrast = minimumContrast(tiles, textColor: color, scrim: scrim)
+        let tiles = panelTileLuminances(for: template)
+        let measured = tiles != nil
+        if let tiles {
+            let keepsDesignValues: Bool = {
+                if case .automatic = textMode {
+                    if attributionMode == nil { return true }
+                    if case .automatic = attributionMode { return true }
+                }
+                return false
+            }()
+            if keepsDesignValues {
+                // 两个色都没覆盖：沿用设计值，按全部三个区域取最差值。
+                contrast = minimumContrast(
+                    tiles,
+                    regions: Self.allRegions,
+                    textColor: color,
+                    scrim: scrim
+                )
             } else {
                 // 先试 0：本来就达标时不该平白加一层蒙层。
-                let plain = minimumContrast(tiles, textColor: color, scrim: 0)
+                let plain = minimumContrast(tiles, regions: Self.textRegions, textColor: color, scrim: 0)
                 if plain >= Self.minimumContrastRatio {
                     scrim = 0
                     contrast = plain
                 } else {
                     var best = 0.6
-                    var bestContrast = minimumContrast(tiles, textColor: color, scrim: best)
+                    var bestContrast = minimumContrast(tiles, regions: Self.textRegions, textColor: color, scrim: best)
                     for step in 0...12 {
                         let candidate = Double(step) * 0.05
-                        let value = minimumContrast(tiles, textColor: color, scrim: candidate)
+                        let value = minimumContrast(tiles, regions: Self.textRegions, textColor: color, scrim: candidate)
                         if value >= Self.minimumContrastRatio {
                             best = candidate
                             bestContrast = value
@@ -953,6 +977,15 @@ public final class ShareCardService {
             }
         }
 
+        let attributionContrast = tiles.map {
+            minimumContrast(
+                $0,
+                regions: Self.attributionRegions,
+                textColor: attributionColor,
+                scrim: scrim
+            )
+        } ?? 0
+
         let recolored = ShareCardTemplate(
             id: template.id,
             theme: template.theme,
@@ -960,15 +993,17 @@ public final class ShareCardService {
             noteArea: template.noteArea,
             attributionArea: template.attributionArea,
             primaryTextColor: color,
-            attributionColor: color,
+            attributionColor: attributionColor,
             customBackgroundID: template.customBackgroundID,
             scrim: scrim
         )
         return ShareCardRecolorResult(
             template: recolored,
             minContrast: contrast,
+            attributionContrast: attributionContrast,
             measured: measured,
             meetsContract: measured && contrast >= Self.minimumContrastRatio,
+            attributionMeetsContract: measured && attributionContrast >= Self.minimumContrastRatio,
             isHeavyScrim: measured && scrim > 0.35
         )
     }
@@ -980,7 +1015,28 @@ public final class ShareCardService {
     ///
     /// 与 Rust 侧一样按 16px 瓦片取均值而不是逐像素：纸纹里一个 2px 的深色纤维不该把
     /// 整张图判成对比度不足。
-    private func panelTileLuminances(for template: ShareCardTemplate) -> [Double]? {
+    private struct TileSample {
+        let region: Int
+        let luminance: Double
+    }
+
+    /// 正文安全区与笔记区。
+    private static let textRegions: Set<Int> = [0, 1]
+    /// 三个区域全部。
+    private static let allRegions: Set<Int> = [0, 1, 2]
+    /// 归属行区域。
+    private static let attributionRegions: Set<Int> = [2]
+
+    private func resolve(_ mode: ShareCardTextColorMode, fallback: ShareCardColor) -> ShareCardColor {
+        switch mode {
+        case .automatic: return fallback
+        case .dark: return ShareCardColor(red: 0.11, green: 0.11, blue: 0.11)
+        case .light: return ShareCardColor(red: 0.98, green: 0.98, blue: 0.98)
+        case .custom(let custom): return custom
+        }
+    }
+
+    private func panelTileLuminances(for template: ShareCardTemplate) -> [TileSample]? {
         let image: NSImage?
         if let customID = template.customBackgroundID {
             image = customBackgroundImage(id: customID)
@@ -997,7 +1053,8 @@ public final class ShareCardService {
         let scaleY = Double(bitmap.pixelsHigh) / Double(Self.canvasSize.height)
         var sums: [Int: (sum: Double, count: Double)] = [:]
 
-        for area in [template.textSafeArea, template.noteArea, template.attributionArea] {
+        let areas = [template.textSafeArea, template.noteArea, template.attributionArea]
+        for (region, area) in areas.enumerated() {
             // AppKit 的安全区原点在左下，位图按左上采样，这里换算。
             let topInCanvas = Double(Self.canvasSize.height) - Double(area.maxY)
             let x0 = Int(Double(area.minX) * scaleX)
@@ -1017,7 +1074,8 @@ public final class ShareCardService {
                             green: color.greenComponent,
                             blue: color.blueComponent
                         )
-                        let key = (y / 16) * 10_000 + (x / 16)
+                        // 区域与瓦片坐标一起进 key：同一位置在不同区域不该合并。
+                        let key = region * 100_000_000 + (y / 16) * 10_000 + (x / 16)
                         var entry = sums[key] ?? (0, 0)
                         entry.sum += Double(lookup.relativeLuminance)
                         entry.count += 1
@@ -1030,14 +1088,22 @@ public final class ShareCardService {
         }
 
         guard !sums.isEmpty else { return nil }
-        return sums.values.map { $0.sum / $0.count }
+        return sums.map { key, value in
+            TileSample(region: key / 100_000_000, luminance: value.sum / value.count)
+        }
     }
 
-    private func minimumContrast(_ tiles: [Double], textColor: ShareCardColor, scrim: Double) -> Double {
+    private func minimumContrast(
+        _ tiles: [TileSample],
+        regions: Set<Int>,
+        textColor: ShareCardColor,
+        scrim: Double
+    ) -> Double {
         let textLuminance = Double(textColor.relativeLuminance)
         let scrimLuminance = textColor.isDark ? 1.0 : 0.0
         var minimum = Double.greatestFiniteMagnitude
-        for tile in tiles {
+        for sample in tiles where regions.contains(sample.region) {
+            let tile = sample.luminance
             let blended = tile * (1 - scrim) + scrimLuminance * scrim
             let lighter = max(textLuminance, blended)
             let darker = min(textLuminance, blended)
@@ -1045,6 +1111,61 @@ public final class ShareCardService {
             minimum = min(minimum, ratio)
         }
         return minimum.isFinite ? minimum : 0
+    }
+
+    /// 自定义主题的存储位置，与背景库平级。
+    public func savedThemesURL() -> URL {
+        customBackgroundsDirectory()
+            .deletingLastPathComponent()
+            .appendingPathComponent("share-card-themes.json")
+    }
+
+    /// 读取已保存的主题。文件缺失或损坏都按「没有」处理，不让编辑器打不开。
+    public func loadSavedThemes() -> [SavedShareCardTheme] {
+        let url = savedThemesURL()
+        guard let data = try? Data(contentsOf: url),
+              let file = try? JSONDecoder().decode(SavedThemeFile.self, from: data) else {
+            return []
+        }
+        return file.themes
+    }
+
+    /// 写回已保存的主题。
+    public func saveSavedThemes(_ themes: [SavedShareCardTheme]) throws {
+        let url = savedThemesURL()
+        try fileManager.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(SavedThemeFile(version: 1, themes: themes))
+        try data.write(to: url, options: .atomic)
+    }
+
+    /// 把一套已保存的配色还原成模板。
+    ///
+    /// 安全区与背景来源绑定：内置主题用它自己的，自定义背景用 `mistWash` 那套
+    /// （Rust 分析器测出的对比度就是按它算的）。
+    public func template(for saved: SavedShareCardTheme) -> ShareCardTemplate {
+        let base: ShareCardTemplate
+        if saved.customBackgroundID != nil {
+            base = makeTemplate(for: .mistWash)
+        } else {
+            let theme = saved.bundledTheme.flatMap(ShareCardTheme.init(rawValue:)) ?? .mistWash
+            base = makeTemplate(for: theme)
+        }
+        return ShareCardTemplate(
+            id: "saved:\(saved.id)",
+            theme: base.theme,
+            textSafeArea: base.textSafeArea,
+            noteArea: base.noteArea,
+            attributionArea: base.attributionArea,
+            primaryTextColor: saved.primaryColor,
+            attributionColor: saved.attributionColor,
+            customBackgroundID: saved.customBackgroundID,
+            scrim: saved.scrim
+        )
     }
 
     /// 画背景：底色 → 图片（自定义或打包素材）→ 安全区蒙层。

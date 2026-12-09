@@ -38,8 +38,12 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     // 主题有 12 个、按固定顺序轮换，用户需要从第一行看起，所以这两块网格都翻转。
     private let themeGridStack = FlippedStackView()
     private let customGridStack = FlippedStackView()
+    private let savedGridStack = FlippedStackView()
+    private let saveThemeButton = NSButton(title: "存为主题…", target: nil, action: nil)
+    private var savedThemes: [SavedShareCardTheme] = []
+    private var savedThemeButtons: [NSButton] = []
     private let backgroundSectionControl = NSSegmentedControl(
-        labels: ["主题", "我的背景"],
+        labels: ["主题", "我的背景", "我的主题"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -52,9 +56,13 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private let horizontalAlignmentControl = NSSegmentedControl()
     private let textColorPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let textColorWell = NSColorWell(frame: .zero)
+    private let attributionColorPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let attributionColorWell = NSColorWell(frame: .zero)
     private let textColorStatusLabel = NSTextField(labelWithString: "")
     /// 当前生效的文字色档位；换背景时回到 `automatic`。
     private var selectedTextColorMode: ShareCardTextColorMode = .automatic
+    /// 归属行档位；nil 表示跟随正文（默认，与旧行为一致）。
+    private var selectedAttributionColorMode: ShareCardTextColorMode?
     private let verticalAlignmentControl = NSSegmentedControl()
     private let changeButton = NSButton(title: "换一换", target: nil, action: nil)
     private let alternativeStack = NSStackView()
@@ -292,6 +300,9 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         customGridStack.orientation = .vertical
         customGridStack.alignment = .leading
         customGridStack.spacing = 8
+        savedGridStack.orientation = .vertical
+        savedGridStack.alignment = .leading
+        savedGridStack.spacing = 8
 
         // 生成与管理按钮**放在滚动区外**。NSScrollView 的 document 不翻转，默认显示的是
         // 底部；把它们放进 document 会被顶到看不见的上方，用户必须往上拖才能发现。
@@ -304,8 +315,15 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         manageBackgroundButton.setAccessibilityLabel("管理背景")
         manageBackgroundButton.identifier = NSUserInterfaceItemIdentifier("share-card-manage-background")
 
+        saveThemeButton.target = self
+        saveThemeButton.action = #selector(saveCurrentTheme)
+        saveThemeButton.setAccessibilityLabel("把当前配色存为主题")
+        saveThemeButton.identifier = NSUserInterfaceItemIdentifier("share-card-save-theme")
+        saveThemeButton.toolTip = "把当前的背景、文字色与蒙层存成一套可复用的主题"
+
         let headerRow = NSStackView(views: [
-            backgroundSectionControl, NSView(), generateBackgroundButton, manageBackgroundButton,
+            backgroundSectionControl, NSView(),
+            saveThemeButton, generateBackgroundButton, manageBackgroundButton,
         ])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
@@ -356,6 +374,20 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         textColorStatusLabel.lineBreakMode = .byTruncatingTail
         textColorStatusLabel.identifier = NSUserInterfaceItemIdentifier("share-card-text-color-status")
 
+        attributionColorPopup.addItems(withTitles: [
+            "跟随正文", "自动", "深色", "浅色", "自定义…",
+        ])
+        attributionColorPopup.target = self
+        attributionColorPopup.action = #selector(attributionColorModeChanged)
+        attributionColorPopup.identifier = NSUserInterfaceItemIdentifier("share-card-attribution-color")
+        attributionColorPopup.setAccessibilityLabel("归属行颜色")
+        attributionColorWell.target = self
+        attributionColorWell.action = #selector(attributionColorWellChanged)
+        attributionColorWell.identifier = NSUserInterfaceItemIdentifier("share-card-attribution-color-well")
+        attributionColorWell.setAccessibilityLabel("自定义归属行颜色")
+        attributionColorWell.isHidden = true
+        attributionColorWell.widthAnchor.constraint(equalToConstant: 44).isActive = true
+
         let textColorLabel = NSTextField(labelWithString: "文字色")
         let textColorRow = NSStackView(views: [
             textColorLabel, textColorPopup, textColorWell, textColorStatusLabel,
@@ -364,6 +396,15 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         textColorRow.alignment = .centerY
         textColorRow.spacing = 8
         textColorLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+
+        let attributionLabel = NSTextField(labelWithString: "归属色")
+        let attributionColorRow = NSStackView(views: [
+            attributionLabel, attributionColorPopup, attributionColorWell,
+        ])
+        attributionColorRow.orientation = .horizontal
+        attributionColorRow.alignment = .centerY
+        attributionColorRow.spacing = 8
+        attributionLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
 
         let verticalLabel = NSTextField(labelWithString: "垂直")
         let verticalRow = NSStackView(views: [verticalLabel, verticalAlignmentControl])
@@ -381,7 +422,8 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
 
         let controls = NSStackView(
             views: [controlsTitle, textScrollView, noteCheckbox, themeRow, fontRow, changeButton,
-                    sizeRow, horizontalRow, verticalRow, textColorRow, alternativeStack, folderCheckbox,
+                    sizeRow, horizontalRow, verticalRow, textColorRow, attributionColorRow,
+                    alternativeStack, folderCheckbox,
                     statusLabel, actionRow]
         )
         controls.orientation = .vertical
@@ -430,6 +472,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             horizontalRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             verticalRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             textColorRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
+            attributionColorRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             alternativeStack.widthAnchor.constraint(equalTo: controls.widthAnchor),
             alternativeStack.heightAnchor.constraint(equalToConstant: 104),
             statusLabel.widthAnchor.constraint(equalTo: controls.widthAnchor),
@@ -792,11 +835,17 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
 
         showBackgroundSection(backgroundSectionControl.selectedSegment)
         reloadCustomBackgroundGrid()
+        reloadSavedThemeGrid()
     }
 
     /// 面板内容。两块网格互斥，同一时间只有一块在滚动视图里。
     private func showBackgroundSection(_ index: Int) {
-        let stack = index == 1 ? customGridStack : themeGridStack
+        let stack: NSStackView
+        switch index {
+        case 1: stack = customGridStack
+        case 2: stack = savedGridStack
+        default: stack = themeGridStack
+        }
         if themeScrollView.documentView !== stack {
             documentWidthConstraint?.isActive = false
             documentWidthConstraint = nil
@@ -891,8 +940,206 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         }
     }
 
+    /// 「我的主题」网格。
+    private func reloadSavedThemeGrid() {
+        savedThemeButtons = []
+        savedGridStack.arrangedSubviews.forEach {
+            savedGridStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+
+        guard !savedThemes.isEmpty else {
+            let hint = NSTextField(labelWithString:
+                "还没有保存的主题。调好文字色后点「存为主题…」，以后一次点回这套配色。")
+            hint.font = .systemFont(ofSize: 11)
+            hint.textColor = .secondaryLabelColor
+            hint.lineBreakMode = .byWordWrapping
+            savedGridStack.addArrangedSubview(hint)
+            return
+        }
+
+        let columns = 4
+        for start in stride(from: 0, to: savedThemes.count, by: columns) {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+
+            for index in start..<min(start + columns, savedThemes.count) {
+                let saved = savedThemes[index]
+                let preview = previewImage(for: saved)
+                let button: NSButton
+                if let preview {
+                    button = NSButton(image: preview, target: self, action: #selector(savedThemeSelected(_:)))
+                } else {
+                    button = NSButton(title: saved.name, target: self, action: #selector(savedThemeSelected(_:)))
+                }
+                button.tag = index
+                button.setButtonType(.toggle)
+                button.state = card.template.id == "saved:\(saved.id)" ? .on : .off
+                button.imageScaling = .scaleProportionallyUpOrDown
+                button.bezelStyle = .regularSquare
+                button.toolTip = saved.name
+                button.setAccessibilityLabel("我的主题 \(saved.name)")
+                button.identifier = NSUserInterfaceItemIdentifier("share-card-saved-theme-\(saved.id)")
+                button.menu = savedThemeMenu(for: index)
+                NSLayoutConstraint.activate([
+                    button.widthAnchor.constraint(equalToConstant: Self.themeThumbnailSize.width),
+                    button.heightAnchor.constraint(equalToConstant: Self.themeThumbnailSize.height),
+                ])
+                savedThemeButtons.append(button)
+
+                let nameLabel = NSTextField(labelWithString: saved.name)
+                nameLabel.alignment = .center
+                nameLabel.font = .systemFont(ofSize: 11)
+                nameLabel.lineBreakMode = .byTruncatingTail
+
+                let item = NSStackView(views: [button, nameLabel])
+                item.orientation = .vertical
+                item.alignment = .centerX
+                item.spacing = 4
+                item.widthAnchor.constraint(equalToConstant: Self.themeThumbnailSize.width).isActive = true
+                row.addArrangedSubview(item)
+            }
+            savedGridStack.addArrangedSubview(row)
+        }
+    }
+
+    /// 主题缩略图：背景图 + 一道该主题的正文色，够识别即可。
+    private func previewImage(for saved: SavedShareCardTheme) -> NSImage? {
+        let template = service.template(for: saved)
+        let background: NSImage?
+        if let customID = template.customBackgroundID {
+            background = service.customBackgroundImage(id: customID)
+        } else {
+            background = service.backgroundImage(for: template.theme)
+        }
+        return background
+    }
+
+    private func savedThemeMenu(for index: Int) -> NSMenu {
+        let menu = NSMenu()
+        let rename = NSMenuItem(title: "重命名…", action: #selector(renameSavedTheme(_:)), keyEquivalent: "")
+        rename.target = self
+        rename.tag = index
+        let delete = NSMenuItem(title: "删除", action: #selector(deleteSavedTheme(_:)), keyEquivalent: "")
+        delete.target = self
+        delete.tag = index
+        menu.addItem(rename)
+        menu.addItem(delete)
+        return menu
+    }
+
+    @objc private func savedThemeSelected(_ sender: NSButton) {
+        guard savedThemes.indices.contains(sender.tag) else { return }
+        let saved = savedThemes[sender.tag]
+        cancelPendingPreviewUpdate()
+        clearAlternatives()
+        card = ShareCard(
+            bookTitle: card.bookTitle,
+            author: card.author,
+            primaryText: card.primaryText,
+            supplementaryNote: card.supplementaryNote,
+            template: service.template(for: saved),
+            typography: card.typography
+        )
+        // 已保存的主题把颜色钉死了；界面照实显示为「自定义」，不用假装是自动测出来的。
+        selectedTextColorMode = .custom(saved.primaryColor)
+        selectedAttributionColorMode = .custom(saved.attributionColor)
+        textColorPopup.selectItem(at: 3)
+        textColorWell.isHidden = false
+        textColorWell.color = nsColor(saved.primaryColor)
+        attributionColorPopup.selectItem(at: 4)
+        attributionColorWell.isHidden = false
+        attributionColorWell.color = nsColor(saved.attributionColor)
+        let measured = service.recolor(card.template, textMode: .automatic, attributionMode: .automatic)
+        updateTextColorStatus(measured)
+        syncThemeSelection()
+        invalidateExport()
+        updatePreview()
+    }
+
+    @objc private func saveCurrentTheme() {
+        guard let window = view.window else { return }
+        let field = NSTextField(string: defaultThemeName())
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+
+        let alert = NSAlert()
+        alert.messageText = "存为主题"
+        alert.informativeText = "会保存当前的背景、正文色、归属行色与蒙层。"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  let saved = SavedShareCardTheme.from(template: self.card.template, name: name) else {
+                return
+            }
+            self.savedThemes.append(saved)
+            do {
+                try self.service.saveSavedThemes(self.savedThemes)
+            } catch {
+                self.statusLabel.stringValue = "保存主题失败：\(error.localizedDescription)"
+                return
+            }
+            self.backgroundSectionControl.selectedSegment = 2
+            self.showBackgroundSection(2)
+            self.reloadSavedThemeGrid()
+            self.syncThemeSelection()
+        }
+    }
+
+    private func defaultThemeName() -> String {
+        if let customID = card.template.customBackgroundID,
+           let background = customBackgrounds.first(where: { $0.id == customID }) {
+            return background.title
+        }
+        return "我的\(card.theme.displayName)主题"
+    }
+
+    @objc private func renameSavedTheme(_ sender: NSMenuItem) {
+        guard savedThemes.indices.contains(sender.tag), let window = view.window else { return }
+        let field = NSTextField(string: savedThemes[sender.tag].name)
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        let alert = NSAlert()
+        alert.messageText = "重命名主题"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            let index = sender.tag
+            let old = self.savedThemes[index]
+            self.savedThemes[index] = SavedShareCardTheme(
+                id: old.id,
+                name: name,
+                bundledTheme: old.bundledTheme,
+                customBackgroundID: old.customBackgroundID,
+                primaryColor: old.primaryColor,
+                attributionColor: old.attributionColor,
+                scrim: old.scrim,
+                createdAt: old.createdAt
+            )
+            try? self.service.saveSavedThemes(self.savedThemes)
+            self.reloadSavedThemeGrid()
+        }
+    }
+
+    @objc private func deleteSavedTheme(_ sender: NSMenuItem) {
+        guard savedThemes.indices.contains(sender.tag) else { return }
+        savedThemes.remove(at: sender.tag)
+        try? service.saveSavedThemes(savedThemes)
+        reloadSavedThemeGrid()
+        syncThemeSelection()
+    }
+
     /// 读一次背景库并刷新网格。
     private func refreshCustomBackgrounds(selecting id: String? = nil) {
+        savedThemes = service.loadSavedThemes()
         Task { @MainActor in
             do {
                 customBackgrounds = try await backgroundService.list()
@@ -931,6 +1178,31 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         applySelectedTextColor()
     }
 
+    @objc private func attributionColorModeChanged() {
+        let index = attributionColorPopup.indexOfSelectedItem
+        attributionColorWell.isHidden = index != 4
+        switch index {
+        case 0:
+            selectedAttributionColorMode = nil
+        case 1:
+            selectedAttributionColorMode = .automatic
+        case 2:
+            selectedAttributionColorMode = .dark
+        case 3:
+            selectedAttributionColorMode = .light
+        default:
+            attributionColorWell.color = nsColor(card.template.attributionColor)
+            selectedAttributionColorMode = .custom(card.template.attributionColor)
+        }
+        applySelectedTextColor()
+    }
+
+    @objc private func attributionColorWellChanged() {
+        guard attributionColorPopup.indexOfSelectedItem == 4 else { return }
+        selectedAttributionColorMode = .custom(shareCardColor(attributionColorWell.color))
+        applySelectedTextColor()
+    }
+
     @objc private func textColorWellChanged() {
         guard textColorPopup.indexOfSelectedItem == 3 else { return }
         selectedTextColorMode = .custom(shareCardColor(textColorWell.color))
@@ -940,7 +1212,11 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     /// 应用当前档位。换色一定要连带重算蒙层：只在浅底上换深色文字，原有 0.20 蒙层
     /// 会让对比度掉到 2:1 以下。
     private func applySelectedTextColor() {
-        let result = service.recolor(card.template, mode: selectedTextColorMode)
+        let result = service.recolor(
+            card.template,
+            textMode: selectedTextColorMode,
+            attributionMode: selectedAttributionColorMode
+        )
         card = ShareCard(
             bookTitle: card.bookTitle,
             author: card.author,
@@ -961,9 +1237,16 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             return
         }
         let contrast = String(format: "对比度 %.1f", result.minContrast)
-        if !result.meetsContract {
-            textColorStatusLabel.stringValue = "\(contrast) · 不足 4.5，建议换色或换背景"
+        if !result.meetsContract || !result.attributionMeetsContract {
+            let attribution = result.attributionMeetsContract
+                ? ""
+                : "，归属行 \(String(format: "%.1f", result.attributionContrast))"
+            textColorStatusLabel.stringValue = "\(contrast)\(attribution) · 不足 4.5，建议换色或换背景"
             textColorStatusLabel.textColor = .systemOrange
+        } else if selectedAttributionColorMode != nil {
+            let attribution = String(format: " · 归属行 %.1f", result.attributionContrast)
+            textColorStatusLabel.stringValue = contrast + attribution
+            textColorStatusLabel.textColor = .secondaryLabelColor
         } else if result.isHeavyScrim {
             textColorStatusLabel.stringValue = "\(contrast) · 蒙层 \(String(format: "%.2f", result.template.scrim)) 偏重"
             textColorStatusLabel.textColor = .systemYellow
@@ -976,8 +1259,11 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     /// 换背景后回到「自动」：新背景有自己的设计色，延续上一张的覆盖值没有意义。
     private func resetTextColorToAutomatic() {
         selectedTextColorMode = .automatic
+        selectedAttributionColorMode = nil
         textColorPopup.selectItem(at: 0)
+        attributionColorPopup.selectItem(at: 0)
         textColorWell.isHidden = true
+        attributionColorWell.isHidden = true
         textColorStatusLabel.stringValue = ""
         textColorStatusLabel.textColor = .secondaryLabelColor
     }
@@ -1054,16 +1340,25 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     }
 
     private func syncThemeSelection() {
-        let usesCustom = card.template.usesCustomBackground
+        // 三种来源互斥：内置主题、直接选的自定义背景、存下来的主题。
+        let isSavedTheme = card.template.id.hasPrefix("saved:")
+        let isPlainCustom = card.template.usesCustomBackground && !isSavedTheme
         for button in themeButtons {
-            button.state = !usesCustom
+            button.state = !card.template.usesCustomBackground
                 && button.tag == ShareCardTheme.allCases.firstIndex(of: card.theme)
                 ? .on
                 : .off
         }
         for (index, button) in customBackgroundButtons.enumerated() {
             guard customBackgrounds.indices.contains(index) else { continue }
-            button.state = card.template.customBackgroundID == customBackgrounds[index].id ? .on : .off
+            button.state = isPlainCustom
+                && card.template.customBackgroundID == customBackgrounds[index].id ? .on : .off
+        }
+        for (index, button) in savedThemeButtons.enumerated() {
+            guard savedThemes.indices.contains(index) else { continue }
+            button.state = isSavedTheme && card.template.id == "saved:\(savedThemes[index].id)"
+                ? .on
+                : .off
         }
     }
 

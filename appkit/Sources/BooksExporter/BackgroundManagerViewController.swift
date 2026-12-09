@@ -25,6 +25,8 @@ final class BackgroundManagerViewController: NSViewController, NSTableViewDataSo
         self.cardService = cardService
         self.onChange = onChange
         super.init(nibName: nil, bundle: nil)
+        // 与生成面板同理：窗口尺寸要跟视图布局一致，否则底部按钮会被裁掉。
+        preferredContentSize = NSSize(width: 620, height: 460)
     }
 
     @available(*, unavailable)
