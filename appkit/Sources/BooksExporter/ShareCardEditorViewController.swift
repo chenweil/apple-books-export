@@ -838,9 +838,9 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     /// 面板内容。两块网格互斥，同一时间只有一块在滚动视图里。
     private func showBackgroundSection(_ index: Int) {
         let isBackgrounds = index == 1
-        // 按钮跟着段走：主题段只有「存为主题…」，我的背景段才出现生成与管理。
-        // 常驻三颗按钮会让人以为「生成背景」属于当前主题。
-        saveThemeButton.isHidden = isBackgrounds
+        // 主题段只做选择，不放操作按钮；三颗操作按钮都归「我的背景」段——
+        // 那里才是挑素材、调色、存下来的地方。
+        saveThemeButton.isHidden = !isBackgrounds
         generateBackgroundButton.isHidden = !isBackgrounds
         manageBackgroundButton.isHidden = !isBackgrounds
         let stack: NSStackView = isBackgrounds ? customGridStack : themeGridStack

@@ -2515,11 +2515,10 @@ enum VerifyLayout {
         let generate = view(named: "share-card-generate-background", in: editor.view) as? NSButton
         let manage = view(named: "share-card-manage-background", in: editor.view) as? NSButton
 
-        check("主题段只显示存为主题", saveTheme?.isHidden == false,
-              "存为主题 hidden=\(String(describing: saveTheme?.isHidden))")
-        check("主题段不显示生成与管理",
-              generate?.isHidden == true && manage?.isHidden == true,
-              "generate=\(String(describing: generate?.isHidden)), manage=\(String(describing: manage?.isHidden))")
+        // 主题段只做选择：三颗操作按钮都不该出现在这里。
+        check("主题段不显示任何操作按钮",
+              saveTheme?.isHidden == true && generate?.isHidden == true && manage?.isHidden == true,
+              "存为主题=\(String(describing: saveTheme?.isHidden)), generate=\(String(describing: generate?.isHidden)), manage=\(String(describing: manage?.isHidden))")
         let themeNames = Set(textFields(in: editor.view).map(\.stringValue))
         check("主题段含我的主题区块", themeNames.contains("我的主题"), "标题=\(themeNames.sorted())")
 
@@ -2534,11 +2533,9 @@ enum VerifyLayout {
         }
         check("切到我的背景后主题缩略图让位", themeButtons.isEmpty,
               "主题按钮数=\(themeButtons.count)")
-        check("我的背景段显示生成与管理",
-              generate?.isHidden == false && manage?.isHidden == false,
-              "generate=\(String(describing: generate?.isHidden)), manage=\(String(describing: manage?.isHidden))")
-        check("我的背景段隐藏存为主题", saveTheme?.isHidden == true,
-              "存为主题 hidden=\(String(describing: saveTheme?.isHidden))")
+        check("我的背景段显示生成、管理与存为主题",
+              generate?.isHidden == false && manage?.isHidden == false && saveTheme?.isHidden == false,
+              "generate=\(String(describing: generate?.isHidden)), manage=\(String(describing: manage?.isHidden)), save=\(String(describing: saveTheme?.isHidden))")
         // 回归点：这两个按钮曾经放在滚动视图的 document 里，被顶到看不见的上方。
         check("生成与管理按钮不在滚动区内",
               generate.map { !insideScrollView($0) } ?? false
