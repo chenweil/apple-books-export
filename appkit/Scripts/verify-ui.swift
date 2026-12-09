@@ -2411,6 +2411,38 @@ enum VerifyLayout {
         check("主题网格有唯一选中态", themeButtons.filter { $0.state == .on }.count == 1,
               "选中数=\(themeButtons.filter { $0.state == .on }.count)")
 
+        // 文字色：换色必须连带重算蒙层，状态行要给出实际对比度。
+        if let textColorPopup = view(named: "share-card-text-color", in: editor.view) as? NSPopUpButton,
+           let status = view(named: "share-card-text-color-status", in: editor.view) as? NSTextField {
+            check("文字色有自动/深/浅/自定义四档",
+                  textColorPopup.itemTitles == ["自动", "深色", "浅色", "自定义…"],
+                  "选项=\(textColorPopup.itemTitles)")
+
+            textColorPopup.selectItem(at: 1)
+            invoke(textColorPopup)
+            check("选深色后报告对比度", status.stringValue.contains("对比度"),
+                  "状态=\(status.stringValue)")
+
+            textColorPopup.selectItem(at: 2)
+            invoke(textColorPopup)
+            check("选浅色后重算蒙层并如实报告",
+                  status.stringValue.contains("对比度"),
+                  "状态=\(status.stringValue)")
+
+            textColorPopup.selectItem(at: 3)
+            invoke(textColorPopup)
+            let well = view(named: "share-card-text-color-well", in: editor.view) as? NSColorWell
+            check("自定义色板只在自定义档出现", well?.isHidden == false,
+                  "well=\(String(describing: well?.isHidden))")
+
+            textColorPopup.selectItem(at: 0)
+            invoke(textColorPopup)
+            check("回到自动档隐藏色板", well?.isHidden == true,
+                  "well=\(String(describing: well?.isHidden))")
+        } else {
+            check("文字色有自动/深/浅/自定义四档", false, "找不到 share-card-text-color")
+        }
+
         let fontPopup = view(named: "share-card-font", in: editor.view) as? NSPopUpButton
         let sizeModePopup = view(named: "share-card-size-mode", in: editor.view) as? NSPopUpButton
         let fontSizePopup = view(named: "share-card-font-size", in: editor.view) as? NSPopUpButton
@@ -2497,10 +2529,16 @@ enum VerifyLayout {
         }
         check("切到我的背景后主题缩略图让位", themeButtons.isEmpty,
               "主题按钮数=\(themeButtons.count)")
-        let actionTitles = Set(buttons(in: editor.view).map(\.title))
-        check("我的背景提供生成与入口按钮",
-              actionTitles.contains("生成背景…") && actionTitles.contains("管理…"),
-              "按钮=\(actionTitles.sorted())")
+        let generate = view(named: "share-card-generate-background", in: editor.view) as? NSButton
+        let manage = view(named: "share-card-manage-background", in: editor.view) as? NSButton
+        check("我的背景提供生成与管理按钮", generate != nil && manage != nil,
+              "生成=\(generate?.title ?? "缺失"), 管理=\(manage?.title ?? "缺失")")
+        // 回归点：这两个按钮曾经放在滚动视图的 document 里，被顶到看不见的上方，
+        // 用户必须往上拖才能发现。它们必须在滚动区之外，一进编辑器就可见。
+        check("生成与管理按钮不在滚动区内",
+              generate.map { !insideScrollView($0) } ?? false
+                  && manage.map { !insideScrollView($0) } ?? false,
+              "generate=\(generate.map { insideScrollView($0) } ?? true), manage=\(manage.map { insideScrollView($0) } ?? true)")
 
         let panelFrameAfter = themeScrollView.map { frame(of: $0, in: editor.view) }
         check("切换后面板尺寸不变",
@@ -2714,6 +2752,16 @@ enum VerifyLayout {
 
     private static func runMainLoop(for duration: TimeInterval) {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: duration))
+    }
+
+    /// 视图是否被某个滚动视图包着（被包着就可能需要滚动才能看到）。
+    private static func insideScrollView(_ view: NSView) -> Bool {
+        var node: NSView? = view.superview
+        while let current = node {
+            if current is NSScrollView { return true }
+            node = current.superview
+        }
+        return false
     }
 
     private static func invoke(_ item: NSMenuItem) {

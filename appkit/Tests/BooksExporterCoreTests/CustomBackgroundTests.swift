@@ -188,6 +188,88 @@ final class CustomBackgroundTests: XCTestCase {
         XCTAssertFalse(ShareCardColor(hexString: "#FAFAFA")!.isDark)
     }
 
+    /// 上下两半深浅分明：任何单一文字色都会有一侧达不到 4.5，必须靠蒙层。
+    private func writeSplitBackground(id: String, in home: URL) throws {
+        let directory = home
+            .appendingPathComponent("Library/Application Support/books-exporter/backgrounds", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let size = NSSize(width: 1200, height: 1600)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor(calibratedWhite: 0.15, alpha: 1).setFill()
+        NSRect(origin: .zero, size: size).fill()
+        NSColor(calibratedWhite: 0.85, alpha: 1).setFill()
+        NSRect(x: 0, y: 0, width: 1200, height: 800).fill()
+        image.unlockFocus()
+        guard let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw XCTSkip("无法构造测试 PNG")
+        }
+        try png.write(to: directory.appendingPathComponent("bg-\(id).png"))
+    }
+
+    func testRecolorKeepsASafeCombinationFreeOfScrim() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe0000cafe0000"
+        try writeBackground(id: id, color: NSColor(calibratedWhite: 0.93, alpha: 1), in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let template = service.customBackgroundTemplate(for: makeBackground(id: id, scrim: 0))
+        let result = service.recolor(template, mode: .dark)
+
+        XCTAssertEqual(result.template.scrim, 0, "浅底配深字不该需要蒙层")
+        XCTAssertTrue(result.meetsContract)
+        XCTAssertFalse(result.isHeavyScrim)
+    }
+
+    func testRecolorAddsTheScrimTheChosenColorNeeds() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe1111cafe1111"
+        try writeBackground(id: id, color: NSColor(calibratedWhite: 0.93, alpha: 1), in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let template = service.customBackgroundTemplate(for: makeBackground(id: id, scrim: 0))
+        // 浅色文字压在浅色纸上：0.6 的深蒙层也救不回来，必须如实报告而不是假装能读。
+        let result = service.recolor(template, mode: .light)
+
+        XCTAssertEqual(result.template.scrim, 0.6, "应给出上限蒙层")
+        XCTAssertFalse(result.meetsContract, "浅底配浅字在上限内达不到 4.5")
+        XCTAssertTrue(result.isHeavyScrim)
+        XCTAssertEqual(result.template.primaryTextColor, result.template.attributionColor)
+    }
+
+    func testRecolorOnAMixedBackgroundFindsTheSmallestWorkableScrim() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe2222cafe2222"
+        try writeSplitBackground(id: id, in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let template = service.customBackgroundTemplate(for: makeBackground(id: id, scrim: 0))
+        let result = service.recolor(template, mode: .dark)
+
+        XCTAssertGreaterThan(result.template.scrim, 0, "深浅并存时任何单色都需要蒙层")
+        XCTAssertTrue(result.meetsContract, "上限内应达标，实际 \(result.minContrast)")
+    }
+
+    func testAutomaticModeKeepsTheMeasuredScrim() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let id = "cafe3333cafe3333"
+        try writeBackground(id: id, color: NSColor(calibratedWhite: 0.93, alpha: 1), in: home)
+
+        let service = ShareCardService(homeDirectory: home)
+        let template = service.customBackgroundTemplate(for: makeBackground(id: id, textColor: "#141414", scrim: 0.2))
+        let result = service.recolor(template, mode: .automatic)
+
+        XCTAssertEqual(result.template.scrim, 0.2, "自动档不应改动生成时测出的蒙层")
+        XCTAssertEqual(result.template.primaryTextColor, ShareCardColor(hexString: "#141414"))
+        XCTAssertTrue(result.measured)
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("CustomBackgroundTests-\(UUID().uuidString)", isDirectory: true)

@@ -1,5 +1,13 @@
 import AppKit
 
+/// 内容从上往下排的 NSStackView。
+///
+/// 用于滚动视图的 document：默认的 NSStackView 在非翻转坐标系里从下往上长，滚动视图
+/// 一打开显示的是最后一行，用户得往上拖才知道上面还有内容。
+final class FlippedStackView: NSStackView {
+    override var isFlipped: Bool { true }
+}
+
 final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate {
     private static let alternativePreviewSize = NSSize(width: 72, height: 96)
     private static let previewSize = NSSize(width: 360, height: 480)
@@ -26,8 +34,10 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private let textScrollView = NSScrollView()
     private let noteCheckbox = NSButton(checkboxWithTitle: "添加笔记", target: nil, action: nil)
     private let themeScrollView = NSScrollView()
-    private let themeGridStack = NSStackView()
-    private let customGridStack = NSStackView()
+    // NSStackView 默认不是 flipped：document 从下往上长，滚动视图一打开看到的是最后一行。
+    // 主题有 12 个、按固定顺序轮换，用户需要从第一行看起，所以这两块网格都翻转。
+    private let themeGridStack = FlippedStackView()
+    private let customGridStack = FlippedStackView()
     private let backgroundSectionControl = NSSegmentedControl(
         labels: ["主题", "我的背景"],
         trackingMode: .selectOne,
@@ -40,6 +50,11 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private let sizeModePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let fontSizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let horizontalAlignmentControl = NSSegmentedControl()
+    private let textColorPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let textColorWell = NSColorWell(frame: .zero)
+    private let textColorStatusLabel = NSTextField(labelWithString: "")
+    /// 当前生效的文字色档位；换背景时回到 `automatic`。
+    private var selectedTextColorMode: ShareCardTextColorMode = .automatic
     private let verticalAlignmentControl = NSSegmentedControl()
     private let changeButton = NSButton(title: "换一换", target: nil, action: nil)
     private let alternativeStack = NSStackView()
@@ -266,7 +281,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
 
-        let themeLabel = NSTextField(labelWithString: "主题")
+        let themeLabel = NSTextField(labelWithString: "背景")
         // 主题与「我的背景」共用同一块有界面板：分段控件切换 documentView，
         // 面板高度不变，窗口尺寸也就不随背景数量变化。
         backgroundSectionControl.selectedSegment = 0
@@ -277,7 +292,26 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         customGridStack.orientation = .vertical
         customGridStack.alignment = .leading
         customGridStack.spacing = 8
-        let themeColumn = NSStackView(views: [backgroundSectionControl, themeScrollView])
+
+        // 生成与管理按钮**放在滚动区外**。NSScrollView 的 document 不翻转，默认显示的是
+        // 底部；把它们放进 document 会被顶到看不见的上方，用户必须往上拖才能发现。
+        generateBackgroundButton.target = self
+        generateBackgroundButton.action = #selector(openBackgroundGenerator)
+        generateBackgroundButton.setAccessibilityLabel("生成背景")
+        generateBackgroundButton.identifier = NSUserInterfaceItemIdentifier("share-card-generate-background")
+        manageBackgroundButton.target = self
+        manageBackgroundButton.action = #selector(openBackgroundManager)
+        manageBackgroundButton.setAccessibilityLabel("管理背景")
+        manageBackgroundButton.identifier = NSUserInterfaceItemIdentifier("share-card-manage-background")
+
+        let headerRow = NSStackView(views: [
+            backgroundSectionControl, NSView(), generateBackgroundButton, manageBackgroundButton,
+        ])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+
+        let themeColumn = NSStackView(views: [headerRow, themeScrollView])
         themeColumn.orientation = .vertical
         themeColumn.alignment = .leading
         themeColumn.spacing = 6
@@ -305,6 +339,32 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         horizontalRow.alignment = .centerY
         horizontalRow.spacing = 8
 
+        textColorPopup.addItems(withTitles: ["自动", "深色", "浅色", "自定义…"])
+        textColorPopup.target = self
+        textColorPopup.action = #selector(textColorModeChanged)
+        textColorPopup.identifier = NSUserInterfaceItemIdentifier("share-card-text-color")
+        textColorPopup.setAccessibilityLabel("文字色")
+        textColorWell.target = self
+        textColorWell.action = #selector(textColorWellChanged)
+        textColorWell.identifier = NSUserInterfaceItemIdentifier("share-card-text-color-well")
+        textColorWell.setAccessibilityLabel("自定义文字色")
+        textColorWell.isHidden = true
+        textColorWell.widthAnchor.constraint(equalToConstant: 44).isActive = true
+
+        textColorStatusLabel.font = .systemFont(ofSize: 11)
+        textColorStatusLabel.textColor = .secondaryLabelColor
+        textColorStatusLabel.lineBreakMode = .byTruncatingTail
+        textColorStatusLabel.identifier = NSUserInterfaceItemIdentifier("share-card-text-color-status")
+
+        let textColorLabel = NSTextField(labelWithString: "文字色")
+        let textColorRow = NSStackView(views: [
+            textColorLabel, textColorPopup, textColorWell, textColorStatusLabel,
+        ])
+        textColorRow.orientation = .horizontal
+        textColorRow.alignment = .centerY
+        textColorRow.spacing = 8
+        textColorLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+
         let verticalLabel = NSTextField(labelWithString: "垂直")
         let verticalRow = NSStackView(views: [verticalLabel, verticalAlignmentControl])
         verticalRow.orientation = .horizontal
@@ -321,7 +381,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
 
         let controls = NSStackView(
             views: [controlsTitle, textScrollView, noteCheckbox, themeRow, fontRow, changeButton,
-                    sizeRow, horizontalRow, verticalRow, alternativeStack, folderCheckbox,
+                    sizeRow, horizontalRow, verticalRow, textColorRow, alternativeStack, folderCheckbox,
                     statusLabel, actionRow]
         )
         controls.orientation = .vertical
@@ -358,16 +418,18 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             thumbnailStack.heightAnchor.constraint(equalToConstant: 104),
 
             controls.widthAnchor.constraint(greaterThanOrEqualToConstant: 400),
-            textScrollView.heightAnchor.constraint(equalToConstant: 140),
+            textScrollView.heightAnchor.constraint(equalToConstant: 112),
             textScrollView.widthAnchor.constraint(equalTo: controls.widthAnchor),
             themeRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             themeScrollView.widthAnchor.constraint(equalTo: controls.widthAnchor, constant: -48),
-            themeScrollView.heightAnchor.constraint(equalToConstant: 96),
+            themeScrollView.heightAnchor.constraint(equalToConstant: 126),
             themeColumn.widthAnchor.constraint(equalTo: themeRow.widthAnchor, constant: -48),
+            headerRow.widthAnchor.constraint(equalTo: themeColumn.widthAnchor),
             fontRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             sizeRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             horizontalRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             verticalRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
+            textColorRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             alternativeStack.widthAnchor.constraint(equalTo: controls.widthAnchor),
             alternativeStack.heightAnchor.constraint(equalToConstant: 104),
             statusLabel.widthAnchor.constraint(equalTo: controls.widthAnchor),
@@ -394,6 +456,8 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             theme: theme,
             typography: card.typography
         )
+        resetTextColorToAutomatic()
+        applySelectedTextColor()
         syncThemeSelection()
         invalidateExport()
         updatePreview()
@@ -483,6 +547,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         cancelPendingPreviewUpdate()
         card = alternativeCards[sender.tag]
         textView.string = card.primaryText
+        resetTextColorToAutomatic()
         syncThemeSelection()
         fontPopup.selectItem(at: ShareCardFont.allCases.firstIndex(of: card.font) ?? 0)
         syncTypographyControls()
@@ -759,19 +824,6 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             $0.removeFromSuperview()
         }
 
-        generateBackgroundButton.target = self
-        generateBackgroundButton.action = #selector(openBackgroundGenerator)
-        generateBackgroundButton.setAccessibilityLabel("生成背景")
-        manageBackgroundButton.target = self
-        manageBackgroundButton.action = #selector(openBackgroundManager)
-        manageBackgroundButton.setAccessibilityLabel("管理背景")
-
-        let actions = NSStackView(views: [generateBackgroundButton, manageBackgroundButton, NSView()])
-        actions.orientation = .horizontal
-        actions.alignment = .centerY
-        actions.spacing = 8
-        customGridStack.addArrangedSubview(actions)
-
         guard !customBackgrounds.isEmpty else {
             let hint = NSTextField(labelWithString: "还没有自定义背景。生成一张后会自动出现在这里。")
             hint.font = .systemFont(ofSize: 11)
@@ -862,6 +914,87 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         applyCustomBackground(customBackgrounds[sender.tag])
     }
 
+    @objc private func textColorModeChanged() {
+        let index = textColorPopup.indexOfSelectedItem
+        textColorWell.isHidden = index != 3
+        switch index {
+        case 1:
+            selectedTextColorMode = .dark
+        case 2:
+            selectedTextColorMode = .light
+        case 3:
+            textColorWell.color = nsColor(card.template.primaryTextColor)
+            selectedTextColorMode = .custom(card.template.primaryTextColor)
+        default:
+            selectedTextColorMode = .automatic
+        }
+        applySelectedTextColor()
+    }
+
+    @objc private func textColorWellChanged() {
+        guard textColorPopup.indexOfSelectedItem == 3 else { return }
+        selectedTextColorMode = .custom(shareCardColor(textColorWell.color))
+        applySelectedTextColor()
+    }
+
+    /// 应用当前档位。换色一定要连带重算蒙层：只在浅底上换深色文字，原有 0.20 蒙层
+    /// 会让对比度掉到 2:1 以下。
+    private func applySelectedTextColor() {
+        let result = service.recolor(card.template, mode: selectedTextColorMode)
+        card = ShareCard(
+            bookTitle: card.bookTitle,
+            author: card.author,
+            primaryText: card.primaryText,
+            supplementaryNote: card.supplementaryNote,
+            template: result.template,
+            typography: card.typography
+        )
+        updateTextColorStatus(result)
+        invalidateExport()
+        updatePreview()
+    }
+
+    private func updateTextColorStatus(_ result: ShareCardRecolorResult) {
+        guard result.measured else {
+            textColorStatusLabel.stringValue = "对比度无法测量（背景图缺失）"
+            textColorStatusLabel.textColor = .secondaryLabelColor
+            return
+        }
+        let contrast = String(format: "对比度 %.1f", result.minContrast)
+        if !result.meetsContract {
+            textColorStatusLabel.stringValue = "\(contrast) · 不足 4.5，建议换色或换背景"
+            textColorStatusLabel.textColor = .systemOrange
+        } else if result.isHeavyScrim {
+            textColorStatusLabel.stringValue = "\(contrast) · 蒙层 \(String(format: "%.2f", result.template.scrim)) 偏重"
+            textColorStatusLabel.textColor = .systemYellow
+        } else {
+            textColorStatusLabel.stringValue = contrast
+            textColorStatusLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    /// 换背景后回到「自动」：新背景有自己的设计色，延续上一张的覆盖值没有意义。
+    private func resetTextColorToAutomatic() {
+        selectedTextColorMode = .automatic
+        textColorPopup.selectItem(at: 0)
+        textColorWell.isHidden = true
+        textColorStatusLabel.stringValue = ""
+        textColorStatusLabel.textColor = .secondaryLabelColor
+    }
+
+    private func shareCardColor(_ color: NSColor) -> ShareCardColor {
+        let rgb = color.usingColorSpace(.deviceRGB) ?? color
+        return ShareCardColor(
+            red: rgb.redComponent,
+            green: rgb.greenComponent,
+            blue: rgb.blueComponent
+        )
+    }
+
+    private func nsColor(_ color: ShareCardColor) -> NSColor {
+        NSColor(calibratedRed: color.red, green: color.green, blue: color.blue, alpha: 1)
+    }
+
     /// 换成一张自定义背景：只换模板，不动用户的文字与排版。
     private func applyCustomBackground(_ background: GeneratedBackground) {
         // 选中自定义背景时把面板切到「我的背景」，否则用户看不到自己刚选的那张。
@@ -877,6 +1010,8 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             template: service.customBackgroundTemplate(for: background),
             typography: card.typography
         )
+        resetTextColorToAutomatic()
+        applySelectedTextColor()
         syncThemeSelection()
         invalidateExport()
         updatePreview()
