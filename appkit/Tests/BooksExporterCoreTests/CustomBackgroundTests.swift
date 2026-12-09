@@ -319,12 +319,22 @@ final class CustomBackgroundTests: XCTestCase {
             attributionMode: .custom(ShareCardColor(hexString: "#556677")!)
         )
 
-        let saved = try XCTUnwrap(
-            SavedShareCardTheme.from(template: recolored.template, name: "我的纸纹")
+        let typography = ShareCardTypography(
+            font: .lxgwWenKai,
+            sizeMode: .fixed,
+            fontSize: 64,
+            horizontalAlignment: .center,
+            verticalAlignment: .top
+        )
+        let saved = SavedShareCardTheme.from(
+            template: recolored.template,
+            typography: typography,
+            name: "我的纸纹"
         )
         XCTAssertEqual(saved.customBackgroundID, id)
         XCTAssertNil(saved.bundledTheme)
         XCTAssertEqual(saved.scrim, recolored.template.scrim)
+        XCTAssertEqual(saved.typography, typography, "排版必须跟着主题存下来")
 
         try service.saveSavedThemes([saved])
         XCTAssertEqual(service.loadSavedThemes(), [saved])
@@ -343,7 +353,11 @@ final class CustomBackgroundTests: XCTestCase {
         let service = ShareCardService(homeDirectory: home)
 
         let base = service.template(for: .collagePaper)
-        let saved = try XCTUnwrap(SavedShareCardTheme.from(template: base, name: "拼贴"))
+        let saved = SavedShareCardTheme.from(
+            template: base,
+            typography: .default,
+            name: "拼贴"
+        )
         XCTAssertEqual(saved.bundledTheme, ShareCardTheme.collagePaper.rawValue)
         XCTAssertNil(saved.customBackgroundID)
 
@@ -352,6 +366,32 @@ final class CustomBackgroundTests: XCTestCase {
         XCTAssertEqual(restored.noteArea, base.noteArea)
         XCTAssertEqual(restored.theme, .collagePaper)
         XCTAssertNil(restored.customBackgroundID)
+    }
+
+    func testAThemeSavedBeforeTypographyExistedStillLoads() throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let service = ShareCardService(homeDirectory: home)
+        let url = service.savedThemesURL()
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        // 旧格式：没有 typography 字段。
+        let legacy = """
+        {"version":1,"themes":[{"id":"A1","name":"旧主题","bundledTheme":"mistWash",
+          "primaryColor":{"red":0.1,"green":0.1,"blue":0.1,"alpha":1},
+          "attributionColor":{"red":0.2,"green":0.2,"blue":0.2,"alpha":1},
+          "scrim":0.2,"createdAt":760000000}]}
+        """
+        try Data(legacy.utf8).write(to: url)
+
+        let themes = service.loadSavedThemes()
+        XCTAssertEqual(themes.count, 1)
+        XCTAssertNil(themes[0].typography, "旧文件没有排版，解码为 nil")
+        let template = service.template(for: themes[0])
+        XCTAssertEqual(template.theme, .mistWash)
+        XCTAssertEqual(template.scrim, 0.2)
     }
 
     func testAThemeFileThatIsGarbageLoadsAsEmpty() throws {

@@ -20,6 +20,11 @@ public struct SavedShareCardTheme: Equatable, Codable, Identifiable {
     public let attributionColor: ShareCardColor
     /// 蒙层不透明度。
     public let scrim: Double
+    /// 整套排版（字体、字号模式、字号、对齐）。
+    ///
+    /// 内置模板切换时**不**覆盖用户排版（ADR 0003）；「我的主题」相反，它是用户自己存下来的
+    /// 整套版式快照，选中就该回到当时的样子。旧文件没有这个字段，解码为 nil 并沿用当前排版。
+    public let typography: ShareCardTypography?
     /// 创建时间。
     public let createdAt: Date
 
@@ -31,6 +36,7 @@ public struct SavedShareCardTheme: Equatable, Codable, Identifiable {
         primaryColor: ShareCardColor,
         attributionColor: ShareCardColor,
         scrim: Double,
+        typography: ShareCardTypography? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -40,28 +46,24 @@ public struct SavedShareCardTheme: Equatable, Codable, Identifiable {
         self.primaryColor = primaryColor
         self.attributionColor = attributionColor
         self.scrim = scrim
+        self.typography = typography
         self.createdAt = createdAt
     }
 
-    /// 由当前模板推导。两个背景身份必须恰好给出一个。
-    public static func from(template: ShareCardTemplate, name: String) -> SavedShareCardTheme? {
-        if let customID = template.customBackgroundID {
-            return SavedShareCardTheme(
-                name: name,
-                bundledTheme: nil,
-                customBackgroundID: customID,
-                primaryColor: template.primaryTextColor,
-                attributionColor: template.attributionColor,
-                scrim: template.scrim
-            )
-        }
-        return SavedShareCardTheme(
+    /// 由当前模板与排版推导。背景身份按自定义背景 ID 或内置主题名二选一。
+    public static func from(
+        template: ShareCardTemplate,
+        typography: ShareCardTypography,
+        name: String
+    ) -> SavedShareCardTheme {
+        SavedShareCardTheme(
             name: name,
-            bundledTheme: template.theme.rawValue,
-            customBackgroundID: nil,
+            bundledTheme: template.customBackgroundID == nil ? template.theme.rawValue : nil,
+            customBackgroundID: template.customBackgroundID,
             primaryColor: template.primaryTextColor,
             attributionColor: template.attributionColor,
-            scrim: template.scrim
+            scrim: template.scrim,
+            typography: typography
         )
     }
 }

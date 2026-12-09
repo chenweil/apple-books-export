@@ -1043,8 +1043,11 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             primaryText: card.primaryText,
             supplementaryNote: card.supplementaryNote,
             template: service.template(for: saved),
-            typography: card.typography
+            // 我的主题是整套版式快照：字体、字号、对齐都跟着回来。旧文件没有排版就用当前的。
+            typography: saved.typography ?? card.typography
         )
+        fontPopup.selectItem(at: ShareCardFont.allCases.firstIndex(of: card.font) ?? 0)
+        syncTypographyControls()
         // 已保存的主题把颜色钉死了；界面照实显示为「自定义」，不用假装是自动测出来的。
         selectedTextColorMode = .custom(saved.primaryColor)
         selectedAttributionColorMode = .custom(saved.attributionColor)
@@ -1075,10 +1078,12 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
             let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty,
-                  let saved = SavedShareCardTheme.from(template: self.card.template, name: name) else {
-                return
-            }
+            guard !name.isEmpty else { return }
+            let saved = SavedShareCardTheme.from(
+                template: self.card.template,
+                typography: self.card.typography,
+                name: name
+            )
             self.savedThemes.append(saved)
             do {
                 try self.service.saveSavedThemes(self.savedThemes)
@@ -1124,6 +1129,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
                 primaryColor: old.primaryColor,
                 attributionColor: old.attributionColor,
                 scrim: old.scrim,
+                typography: old.typography,
                 createdAt: old.createdAt
             )
             try? self.service.saveSavedThemes(self.savedThemes)
