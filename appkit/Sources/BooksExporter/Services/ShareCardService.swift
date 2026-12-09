@@ -525,6 +525,9 @@ public final class ShareCardService {
     private let backgroundImageLock = NSLock()
     private var backgroundImageCache: [ShareCardTheme: NSImage] = [:]
     private var customBackgroundImageCache: [String: NSImage] = [:]
+    /// 安全区瓦片亮度按背景缓存：它只取决于图片，与选了什么颜色无关。
+    /// 每次换色都重新采样 1M 像素会把选中动作拖到几百毫秒。
+    private var tileCache: [String: [TileSample]] = [:]
 
     public init(
         fileManager: FileManager = .default,
@@ -1037,6 +1040,14 @@ public final class ShareCardService {
     }
 
     private func panelTileLuminances(for template: ShareCardTemplate) -> [TileSample]? {
+        let key = template.customBackgroundID ?? "bundled:\(template.theme.rawValue)"
+        backgroundImageLock.lock()
+        if let cached = tileCache[key] {
+            backgroundImageLock.unlock()
+            return cached
+        }
+        backgroundImageLock.unlock()
+
         let image: NSImage?
         if let customID = template.customBackgroundID {
             image = customBackgroundImage(id: customID)
@@ -1048,6 +1059,14 @@ public final class ShareCardService {
               let bitmap = NSBitmapImageRep(data: tiff) else {
             return nil
         }
+
+        guard let bytes = bitmap.bitmapData,
+              bitmap.bitsPerSample == 8,
+              bitmap.samplesPerPixel >= 3 else {
+            return nil
+        }
+        let samplesPerPixel = bitmap.samplesPerPixel
+        let bytesPerRow = bitmap.bytesPerRow
 
         let scaleX = Double(bitmap.pixelsWide) / Double(Self.canvasSize.width)
         let scaleY = Double(bitmap.pixelsHigh) / Double(Self.canvasSize.height)
@@ -1068,19 +1087,20 @@ public final class ShareCardService {
             while y < y1 {
                 var x = x0
                 while x < x1 {
-                    if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) {
-                        let lookup = ShareCardColor(
-                            red: color.redComponent,
-                            green: color.greenComponent,
-                            blue: color.blueComponent
-                        )
-                        // 区域与瓦片坐标一起进 key：同一位置在不同区域不该合并。
-                        let key = region * 100_000_000 + (y / 16) * 10_000 + (x / 16)
-                        var entry = sums[key] ?? (0, 0)
-                        entry.sum += Double(lookup.relativeLuminance)
-                        entry.count += 1
-                        sums[key] = entry
-                    }
+                    // 直接读位图字节：colorAt 每次调用都做一次色彩空间换算，1M 像素量级
+                    // 会把「点一下主题」拖成明显卡顿。
+                    let offset = y * bytesPerRow + x * samplesPerPixel
+                    let luminance = channelLuminance(
+                        Int(bytes[offset]),
+                        Int(bytes[offset + 1]),
+                        Int(bytes[offset + 2])
+                    )
+                    // 区域与瓦片坐标一起进 key：同一位置在不同区域不该合并。
+                    let tileKey = region * 100_000_000 + (y / 16) * 10_000 + (x / 16)
+                    var entry = sums[tileKey] ?? (0, 0)
+                    entry.sum += luminance
+                    entry.count += 1
+                    sums[tileKey] = entry
                     x += stride
                 }
                 y += stride
@@ -1088,9 +1108,24 @@ public final class ShareCardService {
         }
 
         guard !sums.isEmpty else { return nil }
-        return sums.map { key, value in
+        let tiles = sums.map { key, value in
             TileSample(region: key / 100_000_000, luminance: value.sum / value.count)
         }
+        backgroundImageLock.lock()
+        tileCache[key] = tiles
+        backgroundImageLock.unlock()
+        return tiles
+    }
+
+    /// sRGB 8 位三元组的 WCAG 相对亮度。
+    private func channelLuminance(_ red: Int, _ green: Int, _ blue: Int) -> Double {
+        func linear(_ value: Int) -> Double {
+            let normalized = Double(value) / 255
+            return normalized <= 0.03928
+                ? normalized / 12.92
+                : pow((normalized + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
     }
 
     private func minimumContrast(

@@ -2192,7 +2192,7 @@ enum VerifyLayout {
         print("\n分享卡片候选布局")
         let book = Book(id: "b1", title: "测试书", author: "某人",
                         totalAnnotations: 1, highlightsCount: 1, notesCount: 0)
-        let editor = ShareCardEditorViewController(book: book, annotation: sample("h0", .highlight))
+        let editor = makeEditor(book: book, annotation: sample("h0", .highlight))
         editor.loadView()
         hosted(editor.view, width: 980, height: 700)
         editor.view.layoutSubtreeIfNeeded()
@@ -2286,7 +2286,7 @@ enum VerifyLayout {
         let book = Book(id: "b1", title: "测试书", author: "某人",
                         totalAnnotations: 1, highlightsCount: 1, notesCount: 0)
         var copiedImages: [NSImage] = []
-        let editor = ShareCardEditorViewController(
+        let editor = makeEditor(
             book: book,
             annotation: sample("h0", .highlight),
             copyHandler: { images in
@@ -2321,7 +2321,7 @@ enum VerifyLayout {
         print("\n分享卡片字体")
         let book = Book(id: "b1", title: "测试书", author: "某人",
                         totalAnnotations: 1, highlightsCount: 1, notesCount: 0)
-        let editor = ShareCardEditorViewController(book: book, annotation: sample("h0", .highlight))
+        let editor = makeEditor(book: book, annotation: sample("h0", .highlight))
         editor.loadView()
         hosted(editor.view, width: 980, height: 700)
         editor.view.layoutSubtreeIfNeeded()
@@ -2365,7 +2365,7 @@ enum VerifyLayout {
         print("\n分享卡片主题网格")
         let book = Book(id: "b1", title: "测试书", author: "某人",
                         totalAnnotations: 1, highlightsCount: 1, notesCount: 0)
-        let editor = ShareCardEditorViewController(book: book, annotation: sample("h0", .highlight))
+        let editor = makeEditor(book: book, annotation: sample("h0", .highlight))
         editor.loadView()
         hosted(editor.view, width: 980, height: 700)
         editor.view.layoutSubtreeIfNeeded()
@@ -2496,7 +2496,7 @@ enum VerifyLayout {
         print("\n分享卡片背景来源分段")
         let book = Book(id: "b1", title: "测试书", author: "某人",
                         totalAnnotations: 1, highlightsCount: 1, notesCount: 0)
-        let editor = ShareCardEditorViewController(book: book, annotation: sample("h0", .highlight))
+        let editor = makeEditor(book: book, annotation: sample("h0", .highlight))
         editor.loadView()
         hosted(editor.view, width: 980, height: 700)
         editor.view.layoutSubtreeIfNeeded()
@@ -2573,7 +2573,7 @@ enum VerifyLayout {
             createdAt: Date(timeIntervalSinceReferenceDate: 0)
         )
         var copiedImages: [NSImage] = []
-        let editor = ShareCardEditorViewController(
+        let editor = makeEditor(
             book: book,
             annotation: annotation,
             copyHandler: { images in
@@ -2756,6 +2756,34 @@ enum VerifyLayout {
             node = current.superview
         }
         return false
+    }
+
+    /// 编辑器构造：背景服务换成桩。
+    ///
+    /// 真实实现每次打开编辑器都会起一个 `background list` 子进程；探针里的断言大量依赖
+    /// 200–300ms 的防抖与定时器，多出来的子进程会把它们拖成偶发失败。
+    private static func makeEditor(
+        book: Book,
+        annotation: Annotation,
+        copyHandler: @escaping ([NSImage]) -> Bool = { images in
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            return pasteboard.writeObjects(images)
+        }
+    ) -> ShareCardEditorViewController {
+        let runner: RustCLIClient.Runner = { _, arguments, _ in
+            if arguments.contains("list") {
+                return .success("{\"schema_version\":1,\"store_root\":\"/tmp\",\"backgrounds\":[]}")
+            }
+            return .success("{\"schema_version\":1}")
+        }
+        let client = RustCLIClient(executableURL: URL(fileURLWithPath: "/bin/true"), runner: runner)
+        return ShareCardEditorViewController(
+            book: book,
+            annotation: annotation,
+            backgroundService: BackgroundService(client: client),
+            copyHandler: copyHandler
+        )
     }
 
     private static func invoke(_ item: NSMenuItem) {

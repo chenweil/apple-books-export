@@ -75,7 +75,10 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private let copyHandler: ([NSImage]) -> Bool
 
     /// 自定义背景：生成与管理都走 CLI，密钥从钥匙串注入。
-    private let backgroundService = BackgroundService(client: RustCLIClient.makeForCurrentApp())
+    ///
+    /// 可注入：UI 回归探针用桩替代真实 CLI，否则每开一次编辑器就起一个子进程，
+    /// 会把定时器驱动的断言拖成偶发失败。
+    private let backgroundService: BackgroundService
     private var customBackgrounds: [GeneratedBackground] = []
     private var customBackgroundButtons: [NSButton] = []
     private let generateBackgroundButton = NSButton(title: "生成背景…", target: nil, action: nil)
@@ -84,6 +87,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     init(
         book: Book,
         annotation: Annotation,
+        backgroundService: BackgroundService? = nil,
         copyHandler: @escaping ([NSImage]) -> Bool = { images in
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
@@ -92,6 +96,8 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     ) {
         self.book = book
         self.annotation = annotation
+        self.backgroundService = backgroundService
+            ?? BackgroundService(client: RustCLIClient.makeForCurrentApp())
         self.card = ShareCardService().makeCard(for: book, annotation: annotation)
         self.copyHandler = copyHandler
         super.init(nibName: nil, bundle: nil)
@@ -1149,13 +1155,17 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private func refreshCustomBackgrounds(selecting id: String? = nil) {
         savedThemes = service.loadSavedThemes()
         Task { @MainActor in
+            let previousIDs = customBackgrounds.map(\.id)
             do {
                 customBackgrounds = try await backgroundService.list()
             } catch {
                 customBackgrounds = []
                 statusLabel.stringValue = "读取背景库失败：\(error.localizedDescription)"
             }
-            reloadThemeGrid()
+            // 内容没变就不重建网格：重建会打乱正在进行的排版与选中态。
+            if customBackgrounds.map(\.id) != previousIDs {
+                reloadThemeGrid()
+            }
             if let id, let background = customBackgrounds.first(where: { $0.id == id }) {
                 applyCustomBackground(background)
             } else {
