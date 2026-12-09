@@ -59,23 +59,24 @@ impl MockProvider {
             .expect("nonblocking listener");
         let records = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let png = solid_png();
+        let png = Arc::new(solid_png());
         let base = format!("http://{address}");
         let base_for_thread = base.clone();
         let records_for_thread = Arc::clone(&records);
         let stop_for_thread = Arc::clone(&stop);
 
+        // 每个连接一个线程：`handle` 要读满 body 再优雅关闭，单个连接不能阻塞 accept，
+        // 否则并行跑测试时别的客户端会等出 transport 错误。
         let join = thread::spawn(move || {
             while !stop_for_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        handle(
-                            stream,
-                            behaviour,
-                            &base_for_thread,
-                            &png,
-                            &records_for_thread,
-                        );
+                        let base = base_for_thread.clone();
+                        let png = Arc::clone(&png);
+                        let records = Arc::clone(&records_for_thread);
+                        thread::spawn(move || {
+                            handle(stream, behaviour, &base, &png, &records);
+                        });
                     }
                     Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(StdDuration::from_millis(10));
@@ -120,21 +121,40 @@ fn handle(
     mut stream: TcpStream,
     behaviour: Behaviour,
     base: &str,
-    png: &[u8],
+    png: &Arc<Vec<u8>>,
     records: &Arc<Mutex<Vec<Recorded>>>,
 ) {
     stream
         .set_read_timeout(Some(StdDuration::from_secs(5)))
         .expect("read timeout");
+    // 必须读完整请求（头 + Content-Length 指定的 body）再回包。
+    //
+    // 之前读到 `\r\n\r\n` 就回包并关闭连接：客户端此时可能还在写 JSON body，
+    // 会收到 RST，表现为偶发的 `transport_failed`（本机 4 次里挂 1 次，
+    // macOS runner 上直接把整个 Run Rust tests 步骤判红）。
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0_usize;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
                 buffer.extend_from_slice(&chunk[..read]);
-                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                if header_end.is_none() {
+                    if let Some(position) = buffer
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                    {
+                        let end = position + 4;
+                        header_end = Some(end);
+                        content_length = content_length_of(&buffer[..end]);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buffer.len() >= end + content_length {
+                        break;
+                    }
                 }
             }
             Err(_) => break,
@@ -178,7 +198,14 @@ fn handle(
             .into_bytes(),
         ),
         (_, "/img.png") => ("200 OK", "image/png", png.to_vec()),
-        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+        _ => (
+            "404 Not Found",
+            "application/json",
+            format!(
+                "{{\"errors\":{{\"message\":\"mock got: {method} {path}\"}}}}"
+            )
+            .into_bytes(),
+        ),
     };
 
     let response = format!(
@@ -188,6 +215,22 @@ fn handle(
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.write_all(&body);
     let _ = stream.flush();
+    // 先关写端再读空输入：直接 drop 会在接收缓冲还有数据时发 RST。
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut sink = [0_u8; 256];
+    while matches!(stream.read(&mut sink), Ok(read) if read > 0) {}
+}
+
+/// 从请求头里取 `Content-Length`；没有就当 0。
+fn content_length_of(headers: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if name.eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().unwrap_or(0);
+        }
+    }
+    0
 }
 
 /// 一张纯奶油色 1536×2048 PNG：够真实（要过缩放与分析），体积又小。
