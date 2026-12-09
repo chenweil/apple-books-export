@@ -19,6 +19,12 @@ final class SettingsViewController: NSViewController {
     private let customRemoveButton = NSButton(frame: .zero)
     private let applyButton = NSButton(frame: .zero)
 
+    /// 背景生成的密钥。两条通道各存一个 account，与语音互不覆盖。
+    private let backgroundKeychain: KeychainStoring = KeychainStore()
+    private let modelScopeKeyField = NSSecureTextField(frame: .zero)
+    private let miniMaxKeyField = NSSecureTextField(frame: .zero)
+    private let backgroundStatusLabel = NSTextField(labelWithString: "")
+
     /// What the pickers currently show. Kept apart from what is *committed*:
     /// browsing another channel must not silently reconfigure the app.
     private var selectedProvider: SpeechProviderOption = .senseAudio
@@ -74,6 +80,7 @@ final class SettingsViewController: NSViewController {
         contentStack.alignment = .leading
         contentStack.spacing = 16
         addSpeechSection(to: contentStack)
+        addBackgroundSection(to: contentStack)
 
         rootView.addSubview(contentStack)
         NSLayoutConstraint.activate([
@@ -230,6 +237,134 @@ final class SettingsViewController: NSViewController {
         row.spacing = 12
         return row
     }()
+
+    /// 背景图生成的密钥。
+    ///
+    /// 与语音一样只存钥匙串：CLI 从不接受密钥参数，Swift 侧把它注入子进程环境。
+    /// 两个通道分开存，切换通道不会互相覆盖，也不会因为语音在用 MiniMax 就把生图
+    /// 密钥悄悄换掉。
+    private func addBackgroundSection(to stack: NSStackView) {
+        let separator = NSBox()
+        separator.boxType = .separator
+
+        let title = NSTextField(labelWithString: "背景图生成")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+
+        let detail = NSTextField(labelWithString:
+            "用 MiniMax-H3-Image 生成分享卡片背景。密钥只保存在本机钥匙串，只注入 background 子进程；"
+            + "魔搭令牌需要在 modelscope.cn 绑定已实名的阿里云账号。")
+        detail.textColor = .secondaryLabelColor
+        detail.maximumNumberOfLines = 0
+        detail.lineBreakMode = .byWordWrapping
+
+        let modelScopeRow = backgroundKeyRow(
+            label: "魔搭令牌",
+            field: modelScopeKeyField,
+            identifier: "settings.background-modelscope-key",
+            account: BackgroundService.modelScopeKeyName
+        )
+        let miniMaxRow = backgroundKeyRow(
+            label: "MiniMax 图片密钥",
+            field: miniMaxKeyField,
+            identifier: "settings.background-minimax-key",
+            account: BackgroundService.miniMaxKeyName
+        )
+
+        backgroundStatusLabel.textColor = .secondaryLabelColor
+        backgroundStatusLabel.maximumNumberOfLines = 0
+        backgroundStatusLabel.lineBreakMode = .byWordWrapping
+        backgroundStatusLabel.identifier = NSUserInterfaceItemIdentifier("settings.background-status")
+
+        for view in [separator, title, detail, modelScopeRow, miniMaxRow, backgroundStatusLabel] {
+            stack.addArrangedSubview(view)
+        }
+        separator.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        detail.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        modelScopeRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        miniMaxRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        backgroundStatusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        refreshBackgroundKeyStatus()
+    }
+
+    private func backgroundKeyRow(
+        label: String,
+        field: NSSecureTextField,
+        identifier: String,
+        account: String
+    ) -> NSStackView {
+        let name = NSTextField(labelWithString: label)
+        name.widthAnchor.constraint(equalToConstant: 130).isActive = true
+
+        field.placeholderString = "粘贴密钥后点保存"
+        field.identifier = NSUserInterfaceItemIdentifier(identifier)
+        field.setAccessibilityLabel(label)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.widthAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
+
+        let save = NSButton(title: "保存", target: nil, action: nil)
+        save.identifier = NSUserInterfaceItemIdentifier("\(identifier)-save")
+        save.setAccessibilityLabel("保存\(label)")
+        save.target = self
+        save.action = #selector(saveBackgroundKey(_:))
+        save.tag = account == BackgroundService.modelScopeKeyName ? 0 : 1
+
+        let clear = NSButton(title: "清除", target: nil, action: nil)
+        clear.identifier = NSUserInterfaceItemIdentifier("\(identifier)-clear")
+        clear.setAccessibilityLabel("清除\(label)")
+        clear.target = self
+        clear.action = #selector(clearBackgroundKey(_:))
+        clear.tag = save.tag
+
+        let row = NSStackView(views: [name, field, save, clear])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private var backgroundKeyAccounts: [String] {
+        [BackgroundService.modelScopeKeyName, BackgroundService.miniMaxKeyName]
+    }
+
+    @objc private func saveBackgroundKey(_ sender: NSButton) {
+        guard backgroundKeyAccounts.indices.contains(sender.tag) else { return }
+        let account = backgroundKeyAccounts[sender.tag]
+        let field = sender.tag == 0 ? modelScopeKeyField : miniMaxKeyField
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else {
+            backgroundStatusLabel.stringValue = "密钥不能为空。"
+            return
+        }
+        do {
+            try backgroundKeychain.setSecret(value, forKey: account)
+            // 保存后立刻清空输入框：值留在界面上没有意义，只会被截图带出去。
+            field.stringValue = ""
+            refreshBackgroundKeyStatus()
+        } catch {
+            backgroundStatusLabel.stringValue = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    @objc private func clearBackgroundKey(_ sender: NSButton) {
+        guard backgroundKeyAccounts.indices.contains(sender.tag) else { return }
+        let account = backgroundKeyAccounts[sender.tag]
+        do {
+            try backgroundKeychain.removeSecret(forKey: account)
+            refreshBackgroundKeyStatus()
+        } catch {
+            backgroundStatusLabel.stringValue = "清除失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 只报告有没有存，不报告长度，也不回显值。
+    private func refreshBackgroundKeyStatus() {
+        let states = backgroundKeyAccounts.map { account -> String in
+            let present = (try? backgroundKeychain.secret(forKey: account)).map { !$0.isEmpty } ?? false
+            return "\(account)：\(present ? "已保存" : "未保存")"
+        }
+        backgroundStatusLabel.stringValue = states.joined(separator: " · ")
+    }
 
     private func style(popup: NSPopUpButton, identifier: String) {
         popup.translatesAutoresizingMaskIntoConstraints = false

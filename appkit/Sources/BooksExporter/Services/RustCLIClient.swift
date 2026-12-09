@@ -510,25 +510,61 @@ private struct ExportReceiptDTO: Decodable {
     }
 }
 
+/// 允许取消的子进程句柄。
+///
+/// 背景生成要等 10–20 秒，用户需要能「停止等待」。取消的语义是**杀掉本机 CLI 进程**，
+/// 不是取消供应商侧任务：魔搭的异步任务与 MiniMax 的同步请求都会在服务端继续并计费，
+/// 这一点必须在 UI 文案里说清楚，否则取消会看起来像「没花钱」。
+private final class ProcessCancellationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    func attach(_ process: Process) {
+        lock.lock()
+        self.process = process
+        let alreadyCancelled = cancelled
+        lock.unlock()
+        if alreadyCancelled {
+            process.terminate()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let process = self.process
+        lock.unlock()
+        process?.terminate()
+    }
+}
+
 private enum RustCLIProcessRunner {
     static func run(
         executableURL: URL,
         arguments: [String],
         environment: [String: String]? = nil
     ) async throws -> RustCLICommandResult {
-        try await Task.detached(priority: .userInitiated) {
-            try runSynchronously(
-                executableURL: executableURL,
-                arguments: arguments,
-                environment: environment
-            )
-        }.value
+        let box = ProcessCancellationBox()
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try runSynchronously(
+                    executableURL: executableURL,
+                    arguments: arguments,
+                    environment: environment,
+                    cancellation: box
+                )
+            }.value
+        } onCancel: {
+            box.cancel()
+        }
     }
 
     private static func runSynchronously(
         executableURL: URL,
         arguments: [String],
-        environment: [String: String]?
+        environment: [String: String]?,
+        cancellation: ProcessCancellationBox? = nil
     ) throws -> RustCLICommandResult {
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw RustCLIError.binaryNotFound(path: executableURL.path)
@@ -556,6 +592,7 @@ private enum RustCLIProcessRunner {
 
         do {
             try process.run()
+            cancellation?.attach(process)
         } catch {
             let details = error.localizedDescription
             let lowercased = details.lowercased()

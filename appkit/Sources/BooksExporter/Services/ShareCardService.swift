@@ -249,6 +249,13 @@ public struct ShareCardTemplate: Equatable, Codable {
     public let attributionArea: CGRect
     public let primaryTextColor: ShareCardColor
     public let attributionColor: ShareCardColor
+    /// 非空时用自定义背景图替代打包素材；值是 `GeneratedBackground.id`。
+    public let customBackgroundID: String?
+    /// 蒙层不透明度；0 表示这张背景不需要蒙层。
+    ///
+    /// 蒙层不写进 PNG，渲染时按三个安全区各盖一层。这样同一张背景换模板、或者分析算法
+    /// 改进后重算，都不需要重新生成图片。
+    public let scrim: Double
 
     public init(
         id: String,
@@ -257,7 +264,9 @@ public struct ShareCardTemplate: Equatable, Codable {
         noteArea: CGRect = CGRect(x: 130, y: 300, width: 940, height: 130),
         attributionArea: CGRect = CGRect(x: 130, y: 90, width: 940, height: 180),
         primaryTextColor: ShareCardColor = .nearBlack,
-        attributionColor: ShareCardColor = ShareCardColor(red: 0.18, green: 0.18, blue: 0.18)
+        attributionColor: ShareCardColor = ShareCardColor(red: 0.18, green: 0.18, blue: 0.18),
+        customBackgroundID: String? = nil,
+        scrim: Double = 0
     ) {
         self.id = id
         self.theme = theme
@@ -266,6 +275,40 @@ public struct ShareCardTemplate: Equatable, Codable {
         self.attributionArea = attributionArea
         self.primaryTextColor = primaryTextColor
         self.attributionColor = attributionColor
+        self.customBackgroundID = customBackgroundID
+        self.scrim = max(0, scrim)
+    }
+
+    /// 是否使用自定义背景图。
+    public var usesCustomBackground: Bool {
+        customBackgroundID != nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case theme
+        case textSafeArea
+        case noteArea
+        case attributionArea
+        case primaryTextColor
+        case attributionColor
+        case customBackgroundID
+        case scrim
+    }
+
+    /// 旧草稿里没有 `customBackgroundID` / `scrim`：缺省为「内置素材、无蒙层」，
+    /// 不能因为加了字段就让已保存的草稿解不出来。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        theme = try container.decode(ShareCardTheme.self, forKey: .theme)
+        textSafeArea = try container.decode(CGRect.self, forKey: .textSafeArea)
+        noteArea = try container.decode(CGRect.self, forKey: .noteArea)
+        attributionArea = try container.decode(CGRect.self, forKey: .attributionArea)
+        primaryTextColor = try container.decode(ShareCardColor.self, forKey: .primaryTextColor)
+        attributionColor = try container.decode(ShareCardColor.self, forKey: .attributionColor)
+        customBackgroundID = try container.decodeIfPresent(String.self, forKey: .customBackgroundID)
+        scrim = max(0, try container.decodeIfPresent(Double.self, forKey: .scrim) ?? 0)
     }
 }
 
@@ -440,19 +483,24 @@ public final class ShareCardService {
 
     private let fileManager: FileManager
     private let folderRevealer: (URL) -> Void
+    /// 主目录只用来定位背景库；注入后测试不必碰真实 Application Support。
+    private let homeDirectory: URL
     private let alternativeCursorLock = NSLock()
     private var alternativeCursor = 0
     private let backgroundImageLock = NSLock()
     private var backgroundImageCache: [ShareCardTheme: NSImage] = [:]
+    private var customBackgroundImageCache: [String: NSImage] = [:]
 
     public init(
         fileManager: FileManager = .default,
         folderRevealer: @escaping (URL) -> Void = { folderURL in
             NSWorkspace.shared.activateFileViewerSelecting([folderURL])
-        }
+        },
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) {
         self.fileManager = fileManager
         self.folderRevealer = folderRevealer
+        self.homeDirectory = homeDirectory
     }
 
     public func makeCard(
@@ -769,6 +817,97 @@ public final class ShareCardService {
         return background
     }
 
+    /// 自定义背景库目录，与 Rust 侧 `BackgroundStore` 一致。
+    public func customBackgroundsDirectory() -> URL {
+        homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("books-exporter", isDirectory: true)
+            .appendingPathComponent("backgrounds", isDirectory: true)
+    }
+
+    /// 某条自定义背景的图片文件。
+    ///
+    /// 文件名规则来自 Rust 侧 `catalog::file_name`（`bg-<id>.png`）：两边共用同一个约定，
+    /// 渲染时不必再向 CLI 问一次路径。
+    public func customBackgroundURL(id: String) -> URL {
+        customBackgroundsDirectory().appendingPathComponent("bg-\(id).png")
+    }
+
+    /// 读取并缓存一条自定义背景图。
+    public func customBackgroundImage(id: String) -> NSImage? {
+        backgroundImageLock.lock()
+        if let cached = customBackgroundImageCache[id] {
+            backgroundImageLock.unlock()
+            return cached
+        }
+        backgroundImageLock.unlock()
+
+        let url = customBackgroundURL(id: id)
+        guard let image = NSImage(contentsOf: url) else { return nil }
+
+        backgroundImageLock.lock()
+        customBackgroundImageCache[id] = image
+        backgroundImageLock.unlock()
+        return image
+    }
+
+    /// 用一条自定义背景构造模板。
+    ///
+    /// 安全区取 `mistWash` 那套：Rust 侧的分析器就是用这套最保守的矩形测出来的文字色与
+    /// 蒙层，这里换成别的安全区会让「测出来的对比度」和「实际压字的位置」对不上。
+    public func customBackgroundTemplate(for background: GeneratedBackground) -> ShareCardTemplate {
+        let base = makeTemplate(for: .mistWash)
+        return ShareCardTemplate(
+            id: "custom:\(background.id)",
+            theme: .mistWash,
+            textSafeArea: base.textSafeArea,
+            noteArea: base.noteArea,
+            attributionArea: base.attributionArea,
+            primaryTextColor: background.shareCardColor,
+            attributionColor: background.shareCardColor,
+            customBackgroundID: background.id,
+            scrim: background.scrim
+        )
+    }
+
+    /// 画背景：底色 → 图片（自定义或打包素材）→ 安全区蒙层。
+    ///
+    /// 蒙层盖在图片上、文字下，三个安全区各一层；它不进 PNG 文件本身。
+    private func drawBackground(for template: ShareCardTemplate) {
+        template.theme.fallbackColor.setFill()
+        NSRect(origin: .zero, size: Self.canvasSize).fill()
+
+        let image: NSImage?
+        if let customID = template.customBackgroundID {
+            image = customBackgroundImage(id: customID)
+        } else {
+            image = backgroundImage(for: template.theme)
+        }
+        image?.draw(
+            in: NSRect(origin: .zero, size: Self.canvasSize),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1
+        )
+
+        guard template.scrim > 0 else { return }
+        let scrimColor = template.primaryTextColor.isDark ? NSColor.white : NSColor.black
+
+        // 一块连续的圆角面板，而不是三个各自独立的矩形。
+        //
+        // 三个安全区本来就上下排布，分别铺底会在正文与笔记之间留下两道缝，看起来像渲染
+        // 出错。合并成一块面板后，画面被切成「图」和「纸」两块，是刻意为之的版式。
+        // 面板面积只会变大，不会变小，因此每个安全区拿到的蒙层都不少于分析时测出的值。
+        let panel = template.textSafeArea
+            .union(template.noteArea)
+            .union(template.attributionArea)
+            .insetBy(dx: -24, dy: -24)
+
+        scrimColor.withAlphaComponent(CGFloat(template.scrim)).setFill()
+        NSBezierPath(roundedRect: panel, xRadius: 32, yRadius: 32).fill()
+    }
+
     private func pngData(for card: ShareCard, page: ShareCardPage) throws -> Data {
         let width = Int(Self.canvasSize.width)
         let height = Int(Self.canvasSize.height)
@@ -803,17 +942,7 @@ public final class ShareCardService {
         NSGraphicsContext.current = graphicsContext
         defer { NSGraphicsContext.restoreGraphicsState() }
 
-        card.theme.fallbackColor.setFill()
-        NSRect(origin: .zero, size: Self.canvasSize).fill()
-
-        if let background = backgroundImage(for: card.theme) {
-            background.draw(
-                in: NSRect(origin: .zero, size: Self.canvasSize),
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1
-            )
-        }
+        drawBackground(for: card.template)
 
         guard drawText(
             page.primaryText,

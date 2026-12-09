@@ -176,8 +176,8 @@ Rust CLI 的 machine JSON 协议读取 Apple Books 数据，不实现自己的�
 ```bash
 cd appkit
 swift build               # 编译
-swift test                # 82 项 XCTest
-./Scripts/verify-ui.sh    # 128 条 UI 断言回归探针
+swift test                # 120 项 XCTest
+./Scripts/verify-ui.sh    # 216 条 UI 断言回归探针
 ```
 
 `appkit` CI job（`macos-15`；`macos-14` 于 2026-11-02 退役）在每次 push 到 `main` 以及每个 PR 上执行上面三条命令。
@@ -189,6 +189,20 @@ swift test                # 82 项 XCTest
 （解析优先级：`APPLE_BOOKS_EXPORTER_BIN` 环境变量 → App 包内
 `Contents/Resources` → 可执行文件同级 → `PATH`）。二进制解析、能力边界和已知
 限制详见 [`appkit/README.md`](appkit/README.md)。
+
+### 分享卡片背景
+
+分享卡片编辑器底部的背景面板有两个来源：内置的十二套主题，以及「我的背景」里由
+MiniMax-H3-Image 生成的图（分段控件切换）。
+
+- 「生成背景…」打开生成面板：提示词可手改、可重新拼（7 套风格 × 纹理/插画两种模式）、
+  可选魔搭或 MiniMax 通道。实测 11–20 秒出图；
+- 「停止等待」只杀本机进程——供应商侧任务会继续并计费，界面文案写明这一点；
+- 生成图会被 Rust 侧自动测量可读性：给出文字色与蒙层，编辑器按同一份参数渲染，
+  预览与导出因此不会分叉；
+- 「管理…」可以看缩略图、重命名、删除、在 Finder 中定位；
+- 密钥在「设置 › 背景图生成」里填，存本机钥匙串（`MODELSCOPE_API_KEY`、
+  `MINIMAX_IMAGE_API_KEY`），只注入 `background` 子进程。
 
 ### 语音生成
 

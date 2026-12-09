@@ -27,7 +27,15 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private let noteCheckbox = NSButton(checkboxWithTitle: "添加笔记", target: nil, action: nil)
     private let themeScrollView = NSScrollView()
     private let themeGridStack = NSStackView()
+    private let customGridStack = NSStackView()
+    private let backgroundSectionControl = NSSegmentedControl(
+        labels: ["主题", "我的背景"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
     private var themeButtons: [NSButton] = []
+    private var documentWidthConstraint: NSLayoutConstraint?
     private let fontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let sizeModePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let fontSizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -43,6 +51,13 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     private let closeButton = NSButton(title: "完成", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
     private let copyHandler: ([NSImage]) -> Bool
+
+    /// 自定义背景：生成与管理都走 CLI，密钥从钥匙串注入。
+    private let backgroundService = BackgroundService(client: RustCLIClient.makeForCurrentApp())
+    private var customBackgrounds: [GeneratedBackground] = []
+    private var customBackgroundButtons: [NSButton] = []
+    private let generateBackgroundButton = NSButton(title: "生成背景…", target: nil, action: nil)
+    private let manageBackgroundButton = NSButton(title: "管理…", target: nil, action: nil)
 
     init(
         book: Book,
@@ -86,6 +101,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         reloadThemeGrid()
         syncTypographyControls()
         updatePreview()
+        refreshCustomBackgrounds()
     }
 
     private func makeView() -> NSView {
@@ -251,7 +267,21 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         statusLabel.lineBreakMode = .byTruncatingTail
 
         let themeLabel = NSTextField(labelWithString: "主题")
-        let themeRow = NSStackView(views: [themeLabel, themeScrollView])
+        // 主题与「我的背景」共用同一块有界面板：分段控件切换 documentView，
+        // 面板高度不变，窗口尺寸也就不随背景数量变化。
+        backgroundSectionControl.selectedSegment = 0
+        backgroundSectionControl.target = self
+        backgroundSectionControl.action = #selector(backgroundSectionChanged)
+        backgroundSectionControl.setAccessibilityLabel("背景来源")
+        backgroundSectionControl.identifier = NSUserInterfaceItemIdentifier("share-card-background-section")
+        customGridStack.orientation = .vertical
+        customGridStack.alignment = .leading
+        customGridStack.spacing = 8
+        let themeColumn = NSStackView(views: [backgroundSectionControl, themeScrollView])
+        themeColumn.orientation = .vertical
+        themeColumn.alignment = .leading
+        themeColumn.spacing = 6
+        let themeRow = NSStackView(views: [themeLabel, themeColumn])
         themeRow.orientation = .horizontal
         themeRow.alignment = .centerY
         themeRow.spacing = 8
@@ -332,8 +362,8 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             textScrollView.widthAnchor.constraint(equalTo: controls.widthAnchor),
             themeRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             themeScrollView.widthAnchor.constraint(equalTo: controls.widthAnchor, constant: -48),
-            themeScrollView.heightAnchor.constraint(equalToConstant: 126),
-            themeGridStack.widthAnchor.constraint(equalTo: themeScrollView.contentView.widthAnchor),
+            themeScrollView.heightAnchor.constraint(equalToConstant: 96),
+            themeColumn.widthAnchor.constraint(equalTo: themeRow.widthAnchor, constant: -48),
             fontRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             sizeRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
             horizontalRow.widthAnchor.constraint(equalTo: controls.widthAnchor),
@@ -694,13 +724,211 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             themeGridStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: themeGridStack.widthAnchor).isActive = true
         }
+
+        showBackgroundSection(backgroundSectionControl.selectedSegment)
+        reloadCustomBackgroundGrid()
+    }
+
+    /// 面板内容。两块网格互斥，同一时间只有一块在滚动视图里。
+    private func showBackgroundSection(_ index: Int) {
+        let stack = index == 1 ? customGridStack : themeGridStack
+        if themeScrollView.documentView !== stack {
+            documentWidthConstraint?.isActive = false
+            documentWidthConstraint = nil
+        }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        themeScrollView.documentView = stack
+        if documentWidthConstraint == nil {
+            documentWidthConstraint = stack.widthAnchor.constraint(
+                equalTo: themeScrollView.contentView.widthAnchor
+            )
+            documentWidthConstraint?.isActive = true
+        }
+    }
+
+    @objc private func backgroundSectionChanged() {
+        showBackgroundSection(backgroundSectionControl.selectedSegment)
+        syncThemeSelection()
+    }
+
+    /// 「我的背景」网格：动作按钮 + 已生成背景的缩略图。
+    private func reloadCustomBackgroundGrid() {
+        customBackgroundButtons = []
+        customGridStack.arrangedSubviews.forEach {
+            customGridStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+
+        generateBackgroundButton.target = self
+        generateBackgroundButton.action = #selector(openBackgroundGenerator)
+        generateBackgroundButton.setAccessibilityLabel("生成背景")
+        manageBackgroundButton.target = self
+        manageBackgroundButton.action = #selector(openBackgroundManager)
+        manageBackgroundButton.setAccessibilityLabel("管理背景")
+
+        let actions = NSStackView(views: [generateBackgroundButton, manageBackgroundButton, NSView()])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 8
+        customGridStack.addArrangedSubview(actions)
+
+        guard !customBackgrounds.isEmpty else {
+            let hint = NSTextField(labelWithString: "还没有自定义背景。生成一张后会自动出现在这里。")
+            hint.font = .systemFont(ofSize: 11)
+            hint.textColor = .secondaryLabelColor
+            hint.lineBreakMode = .byWordWrapping
+            customGridStack.addArrangedSubview(hint)
+            return
+        }
+
+        let columns = 4
+        for start in stride(from: 0, to: customBackgrounds.count, by: columns) {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+
+            for index in start..<min(start + columns, customBackgrounds.count) {
+                let background = customBackgrounds[index]
+                let button: NSButton
+                if let image = service.customBackgroundImage(id: background.id) {
+                    button = NSButton(
+                        image: image,
+                        target: self,
+                        action: #selector(customBackgroundSelected(_:))
+                    )
+                } else {
+                    button = NSButton(
+                        title: background.title,
+                        target: self,
+                        action: #selector(customBackgroundSelected(_:))
+                    )
+                }
+                button.tag = index
+                button.setButtonType(.toggle)
+                button.state = card.template.customBackgroundID == background.id ? .on : .off
+                button.imageScaling = .scaleProportionallyUpOrDown
+                button.bezelStyle = .regularSquare
+                button.toolTip = "\(background.title) · \(background.subtitle)"
+                button.setAccessibilityLabel("自定义背景 \(background.title)")
+                button.identifier = NSUserInterfaceItemIdentifier("share-card-custom-\(background.id)")
+                NSLayoutConstraint.activate([
+                    button.widthAnchor.constraint(equalToConstant: Self.themeThumbnailSize.width),
+                    button.heightAnchor.constraint(equalToConstant: Self.themeThumbnailSize.height),
+                ])
+                customBackgroundButtons.append(button)
+
+                var name = background.title
+                if background.isHeavyScrim {
+                    name += "（蒙层偏重）"
+                }
+                let nameLabel = NSTextField(labelWithString: name)
+                nameLabel.alignment = .center
+                nameLabel.font = .systemFont(ofSize: 11)
+                nameLabel.lineBreakMode = .byTruncatingTail
+                nameLabel.toolTip = background.prompt
+
+                let item = NSStackView(views: [button, nameLabel])
+                item.orientation = .vertical
+                item.alignment = .centerX
+                item.spacing = 4
+                item.widthAnchor.constraint(equalToConstant: Self.themeThumbnailSize.width).isActive = true
+                row.addArrangedSubview(item)
+            }
+            customGridStack.addArrangedSubview(row)
+        }
+    }
+
+    /// 读一次背景库并刷新网格。
+    private func refreshCustomBackgrounds(selecting id: String? = nil) {
+        Task { @MainActor in
+            do {
+                customBackgrounds = try await backgroundService.list()
+            } catch {
+                customBackgrounds = []
+                statusLabel.stringValue = "读取背景库失败：\(error.localizedDescription)"
+            }
+            reloadThemeGrid()
+            if let id, let background = customBackgrounds.first(where: { $0.id == id }) {
+                applyCustomBackground(background)
+            } else {
+                syncThemeSelection()
+            }
+        }
+    }
+
+    @objc private func customBackgroundSelected(_ sender: NSButton) {
+        guard customBackgrounds.indices.contains(sender.tag) else { return }
+        applyCustomBackground(customBackgrounds[sender.tag])
+    }
+
+    /// 换成一张自定义背景：只换模板，不动用户的文字与排版。
+    private func applyCustomBackground(_ background: GeneratedBackground) {
+        // 选中自定义背景时把面板切到「我的背景」，否则用户看不到自己刚选的那张。
+        backgroundSectionControl.selectedSegment = 1
+        showBackgroundSection(1)
+        cancelPendingPreviewUpdate()
+        clearAlternatives()
+        card = ShareCard(
+            bookTitle: card.bookTitle,
+            author: card.author,
+            primaryText: card.primaryText,
+            supplementaryNote: card.supplementaryNote,
+            template: service.customBackgroundTemplate(for: background),
+            typography: card.typography
+        )
+        syncThemeSelection()
+        invalidateExport()
+        updatePreview()
+    }
+
+    @objc private func openBackgroundGenerator() {
+        let sheet = BackgroundGenerationViewController(service: backgroundService) { [weak self] background in
+            self?.refreshCustomBackgrounds(selecting: background.id)
+        }
+        presentAsSheet(sheet)
+    }
+
+    @objc private func openBackgroundManager() {
+        let sheet = BackgroundManagerViewController(
+            service: backgroundService,
+            cardService: service
+        ) { [weak self] in
+            guard let self else { return }
+            // 正在用的背景被删掉了就退回内置主题，避免预览里出现一块空白。
+            let currentID = self.card.template.customBackgroundID
+            Task { @MainActor in
+                let backgrounds = (try? await self.backgroundService.list()) ?? []
+                if let currentID, !backgrounds.contains(where: { $0.id == currentID }) {
+                    self.card = self.service.makeCard(
+                        for: self.book,
+                        annotation: self.annotation,
+                        includeNote: self.noteCheckbox.state == .on,
+                        textOverride: self.textView.string,
+                        typography: self.card.typography
+                    )
+                }
+                self.customBackgrounds = backgrounds
+                self.reloadThemeGrid()
+                self.syncThemeSelection()
+                self.invalidateExport()
+                self.updatePreview()
+            }
+        }
+        presentAsSheet(sheet)
     }
 
     private func syncThemeSelection() {
+        let usesCustom = card.template.usesCustomBackground
         for button in themeButtons {
-            button.state = button.tag == ShareCardTheme.allCases.firstIndex(of: card.theme)
+            button.state = !usesCustom
+                && button.tag == ShareCardTheme.allCases.firstIndex(of: card.theme)
                 ? .on
                 : .off
+        }
+        for (index, button) in customBackgroundButtons.enumerated() {
+            guard customBackgrounds.indices.contains(index) else { continue }
+            button.state = card.template.customBackgroundID == customBackgrounds[index].id ? .on : .off
         }
     }
 

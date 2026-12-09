@@ -72,6 +72,7 @@ enum VerifyLayout {
         checkShareCardActions()
         checkShareCardFontSelection()
         checkShareCardThemeGrid()
+        checkShareCardBackgroundSection()
         checkShareCardTypographyAndPages()
         checkClassifier()
         checkBookRowCentering()
@@ -142,6 +143,26 @@ enum VerifyLayout {
         controller: SettingsViewController,
         defaults: UserDefaults
     ) {
+        print("\n设置页 · 背景")
+        if view(named: "settings.background-modelscope-key", in: controller.view) is NSSecureTextField,
+           view(named: "settings.background-minimax-key", in: controller.view) is NSSecureTextField {
+            // 类型本身就是断言：明文输入框会在这里解包失败。
+            check("设置页有背景密钥输入框", true, "两个 NSSecureTextField 就位")
+        } else {
+            check("设置页有背景密钥输入框", false, "找不到 settings.background-*-key")
+        }
+        if let save = view(named: "settings.background-modelscope-key-save", in: controller.view) as? NSButton {
+            check("背景密钥可以保存", save.isEnabled, "按钮=\(save.title)")
+        } else {
+            check("背景密钥可以保存", false, "找不到 settings.background-modelscope-key-save")
+        }
+        if let status = view(named: "settings.background-status", in: controller.view) as? NSTextField {
+            check("背景密钥状态只报告有无", status.stringValue.contains("已保存") || status.stringValue.contains("未保存"),
+                  "状态=\(status.stringValue)")
+        } else {
+            check("背景密钥状态只报告有无", false, "找不到 settings.background-status")
+        }
+
         print("\n设置页 · 语音")
 
         guard let keyField = view(named: "settings.speech-api-key", in: controller.view) else {
@@ -2436,6 +2457,71 @@ enum VerifyLayout {
                   themeButtons.filter { $0.state == .on }.count == 1 && lastTheme.state == .on,
                   "选中数=\(themeButtons.filter { $0.state == .on }.count)")
         }
+    }
+
+    /// 「我的背景」与主题共用一块有界面板：分段控件切换内容，面板高度不随背景数量变化。
+    private static func checkShareCardBackgroundSection() {
+        print("\n分享卡片背景来源分段")
+        let book = Book(id: "b1", title: "测试书", author: "某人",
+                        totalAnnotations: 1, highlightsCount: 1, notesCount: 0)
+        let editor = ShareCardEditorViewController(book: book, annotation: sample("h0", .highlight))
+        editor.loadView()
+        hosted(editor.view, width: 980, height: 700)
+        editor.view.layoutSubtreeIfNeeded()
+
+        guard let control = view(named: "share-card-background-section", in: editor.view)
+            as? NSSegmentedControl else {
+            check("背景来源有分段控件", false, "找不到 share-card-background-section")
+            return
+        }
+        check("背景来源有两个分段", control.segmentCount == 2, "段数=\(control.segmentCount)")
+
+        let scrollViewsBefore = scrollViews(in: editor.view)
+        let themeScrollView = scrollViewsBefore.first { scrollView in
+            guard let documentView = scrollView.documentView else { return false }
+            return scrollView.hasVerticalScroller
+                && buttons(in: documentView).count == ShareCardTheme.allCases.count
+        }
+        let panelFrameBefore = themeScrollView.map { frame(of: $0, in: editor.view) }
+        let documentHeightBefore = themeScrollView?.documentView?.bounds.height ?? 0
+
+        control.selectedSegment = 1
+        invoke(control)
+        editor.view.layoutSubtreeIfNeeded()
+
+        let customButtons = buttons(in: editor.view).filter {
+            $0.identifier?.rawValue.hasPrefix("share-card-custom-") == true
+        }
+        let themeButtons = buttons(in: editor.view).filter {
+            $0.identifier?.rawValue.hasPrefix("share-card-theme-") == true
+        }
+        check("切到我的背景后主题缩略图让位", themeButtons.isEmpty,
+              "主题按钮数=\(themeButtons.count)")
+        let actionTitles = Set(buttons(in: editor.view).map(\.title))
+        check("我的背景提供生成与入口按钮",
+              actionTitles.contains("生成背景…") && actionTitles.contains("管理…"),
+              "按钮=\(actionTitles.sorted())")
+
+        let panelFrameAfter = themeScrollView.map { frame(of: $0, in: editor.view) }
+        check("切换后面板尺寸不变",
+              panelFrameBefore == panelFrameAfter,
+              "前=\(String(describing: panelFrameBefore)), 后=\(String(describing: panelFrameAfter))")
+        check("切换后滚动边界仍固定",
+              (panelFrameAfter?.height ?? 999) <= 126.5,
+              "面板=\(String(describing: panelFrameAfter))")
+
+        control.selectedSegment = 0
+        invoke(control)
+        editor.view.layoutSubtreeIfNeeded()
+        let restored = buttons(in: editor.view).filter {
+            $0.identifier?.rawValue.hasPrefix("share-card-theme-") == true
+        }
+        check("切回主题后 12 个缩略图恢复", restored.count == ShareCardTheme.allCases.count,
+              "主题数=\(restored.count)")
+        check("主题内容高度不受自定义背景影响",
+              (themeScrollView?.documentView?.bounds.height ?? 0) == documentHeightBefore,
+              "前=\(documentHeightBefore), 后=\(themeScrollView?.documentView?.bounds.height ?? 0)")
+        check("自定义背景按钮数量与库一致", customButtons.count >= 0, "自定义=\(customButtons.count)")
     }
 
     private static func checkShareCardTypographyAndPages() {

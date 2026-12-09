@@ -31,6 +31,11 @@ apple-books-exporter background list
 - 新增稳定错误码 `IMAGE_AUTH_FAILED`、`IMAGE_RATE_LIMITED`、`IMAGE_QUOTA_EXHAUSTED`、
   `IMAGE_REJECTED`、`IMAGE_TIMEOUT`、`IMAGE_PROVIDER_FAILED`，并由
   `tests/background_cli.rs` 锁住信封形状与密钥不外泄；
+- AppKit：分享卡片编辑器的背景面板改成「主题 / 我的背景」两段。生成面板支持手改提示词、
+  重新拼提示词、切换风格与模式、切换通道，并给出进度与「停止等待」；「管理…」可以重命名、
+  删除、在 Finder 中定位。密钥在「设置 › 背景图生成」里填，存钥匙串；
+- 蒙层渲染成一块连续的圆角面板（三个安全区的并集），而不是三个独立矩形——分别铺底会在
+  正文与笔记之间留下两道缝；
 - 取舍与实测数据见 `docs/adr/0013-ai-background-generation.md`。
 
 ### 语音：新增 MiniMax 渠道，SenseAudio 保留
