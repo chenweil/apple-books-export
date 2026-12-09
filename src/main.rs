@@ -148,6 +148,12 @@ enum Commands {
         command: SpeechCommands,
     },
 
+    /// 生成并管理分享卡片的背景图（MiniMax-H3-Image）
+    Background {
+        #[command(subcommand)]
+        command: BackgroundCommands,
+    },
+
     /// 配置 LLM 和输出选项
     Config {
         /// LLM Base URL
@@ -459,6 +465,111 @@ enum SpeechProfileCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum BackgroundCommands {
+    /// 生成一张背景图；命中缓存时不请求供应商，也不计费
+    Generate {
+        /// 完整提示词（建议英文）；省略时用 --style/--mode/--subject 拼装
+        #[arg(long)]
+        prompt: Option<String>,
+
+        /// 补充素材描述，可为中文短语
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// 风格预设：paper|watercolor|gradient|botanical|night|stone|collage
+        #[arg(long, default_value = "paper")]
+        style: String,
+
+        /// 用法模式：texture|illustration
+        #[arg(long, default_value = "texture")]
+        mode: String,
+
+        /// 通道：modelscope|minimax
+        #[arg(long, default_value = "modelscope")]
+        provider: String,
+
+        /// 展示名
+        #[arg(long)]
+        title: Option<String>,
+
+        /// 覆盖请求尺寸（仅联调用；魔搭每边上限 2048）
+        #[arg(long)]
+        size: Option<String>,
+
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 只打印将要发送的提示词，不生成
+    Prompt {
+        /// 风格预设
+        #[arg(long, default_value = "paper")]
+        style: String,
+
+        /// 用法模式
+        #[arg(long, default_value = "texture")]
+        mode: String,
+
+        /// 补充素材描述
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 列出本地背景库
+    List {
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 修改背景展示名
+    Rename {
+        /// 背景 ID
+        id: String,
+        /// 新名字
+        title: String,
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 删除一条背景（索引与 PNG）
+    Delete {
+        /// 背景 ID
+        id: String,
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 按当前算法重新分析一条已存背景并更新索引
+    ///
+    /// 生成时算好的文字色与蒙层会存进索引；分析算法改进后（例如采样从逐像素改为瓦片
+    /// 均值），旧条目需要重算。重算只读本地 PNG，不联网、不计费。
+    Reanalyze {
+        /// 背景 ID
+        id: String,
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 分析一张 PNG 的安全区对比度，不联网、不落库
+    Analyze {
+        /// PNG 路径
+        path: PathBuf,
+        /// 以稳定的机器可读 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -541,6 +652,7 @@ async fn main() {
         } => cmd_card(&cli.config, book, single_index, all, &style, output),
         Commands::Cache { book } => cmd_cache(&cli.config, book),
         Commands::Speech { command } => cmd_speech(command).await,
+        Commands::Background { command } => cmd_background(command).await,
         Commands::Config {
             base_url,
             api_key,
@@ -2265,5 +2377,333 @@ mod tests {
         assert_eq!(value["books"][0]["title"], "纳瓦尔宝典");
         assert_eq!(value["books"][0]["author"], "Eric Jorgenson");
         assert_eq!(value["books"][0]["note_count"], 218);
+    }
+}
+
+/// 背景图子命令。
+///
+/// 与语音一样，密钥只从进程环境读（AppKit 从 Keychain 注入），CLI 从不打印它。
+async fn cmd_background(command: BackgroundCommands) -> anyhow::Result<()> {
+    use apple_books_exporter::background as image;
+    use apple_books_exporter::background::{
+        machine as image_machine, ImageMode, ImageProvider, StylePreset,
+    };
+
+    let home =
+        apple_books_exporter::utils::home_dir().ok_or_else(|| anyhow::anyhow!("无法确定主目录"))?;
+    let store = image::BackgroundStore::from_home(&home);
+
+    match command {
+        BackgroundCommands::Prompt {
+            style,
+            mode,
+            subject,
+            json,
+        } => {
+            let style =
+                StylePreset::parse(&style).ok_or_else(|| anyhow::anyhow!("未知风格: {style}"))?;
+            let mode =
+                ImageMode::parse(&mode).ok_or_else(|| anyhow::anyhow!("未知模式: {mode}"))?;
+            let prompt = image::prompt::compose(mode, style, subject.as_deref());
+            if json {
+                let response = serde_json::json!({
+                    "schema_version": apple_books_exporter::SCHEMA_VERSION,
+                    "mode": mode.as_str(),
+                    "style": style.as_str(),
+                    "prompt": prompt,
+                });
+                println!("{}", serde_json::to_string(&response)?);
+            } else {
+                println!("{prompt}");
+                warn_if_cjk(&prompt);
+            }
+            Ok(())
+        }
+        BackgroundCommands::Generate {
+            prompt,
+            subject,
+            style,
+            mode,
+            provider,
+            title,
+            size,
+            json,
+        } => {
+            let provider = match ImageProvider::parse(&provider) {
+                Some(provider) => provider,
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "未知通道: {provider}（可选 modelscope / minimax）"
+                    ))
+                }
+            };
+            let mode =
+                ImageMode::parse(&mode).ok_or_else(|| anyhow::anyhow!("未知模式: {mode}"))?;
+            let style =
+                StylePreset::parse(&style).ok_or_else(|| anyhow::anyhow!("未知风格: {style}"))?;
+            let prompt = prompt
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| image::prompt::compose(mode, style, subject.as_deref()));
+
+            let result = image::generate(
+                &store,
+                &image::GenerateOptions {
+                    provider,
+                    mode,
+                    prompt: &prompt,
+                    title: title.as_deref(),
+                    size: size.as_deref(),
+                },
+            )
+            .await;
+
+            match result {
+                Ok(outcome) => {
+                    if json {
+                        let response = image_machine::generate_response(&outcome, store.root());
+                        match serde_json::to_string(&response) {
+                            Ok(serialized) => finish_machine(Ok(serialized)),
+                            Err(error) => finish_machine(Err(
+                                MachineError::protocol_serialization_failed(error.to_string()),
+                            )),
+                        }
+                    } else {
+                        let entry = &outcome.entry;
+                        let path = store.file_path(entry);
+                        println!(
+                            "背景已保存：{}（id={}）{}",
+                            entry.title,
+                            entry.id,
+                            if outcome.cached {
+                                " · 命中缓存，未请求供应商"
+                            } else {
+                                ""
+                            }
+                        );
+                        println!("  通道    {} / {}", provider.display_name(), entry.model);
+                        println!(
+                            "  尺寸    {} → {}×{}",
+                            entry.size,
+                            image::CANVAS_WIDTH,
+                            image::CANVAS_HEIGHT
+                        );
+                        println!(
+                            "  可读性  文字色 {} · 蒙层 {:.2} · 最差对比度 {:.1}{}",
+                            entry.text_color,
+                            entry.scrim,
+                            entry.min_contrast,
+                            if entry.meets_contract() {
+                                ""
+                            } else {
+                                "（未达 4.5，建议改用纹理模式）"
+                            }
+                        );
+                        if entry.scrim > image::analyze::HEAVY_SCRIM {
+                            println!(
+                                "  注意    蒙层 {:.2} 偏重，画面会被明显洗掉；可换一张或改用纹理模式。",
+                                entry.scrim
+                            );
+                        }
+                        println!("  文件    {}", path.display());
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    if json {
+                        finish_machine(Err(image_machine::error_response(&error)));
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!(error.to_string()))
+                    }
+                }
+            }
+        }
+        BackgroundCommands::List { json } => {
+            let entries = store
+                .load()
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            if json {
+                let backgrounds: Vec<_> = entries
+                    .iter()
+                    .map(|entry| image_machine::BackgroundDto::new(entry, store.file_path(entry)))
+                    .collect();
+                let response = image_machine::BackgroundListResponse {
+                    schema_version: apple_books_exporter::SCHEMA_VERSION,
+                    backgrounds,
+                    store_root: store.root().display().to_string(),
+                };
+                println!("{}", serde_json::to_string(&response)?);
+            } else if entries.is_empty() {
+                println!("还没有自定义背景。运行 `apple-books-exporter background generate` 生成第一张。");
+            } else {
+                println!("自定义背景（{} 条）", entries.len());
+                for entry in &entries {
+                    println!(
+                        "  {}  {}  [{} · {} · 对比度 {:.1}]",
+                        entry.id,
+                        entry.title,
+                        entry.provider,
+                        entry.mode.as_str(),
+                        entry.min_contrast
+                    );
+                }
+                println!("目录：{}", store.root().display());
+            }
+            Ok(())
+        }
+        BackgroundCommands::Rename { id, title, json } => match store.rename(&id, &title) {
+            Ok(entry) => {
+                if json {
+                    let response = image_machine::BackgroundEntryResponse::new(
+                        "background_rename",
+                        &entry,
+                        store.file_path(&entry),
+                    );
+                    println!("{}", serde_json::to_string(&response)?);
+                } else {
+                    println!("已改名：{} → {}", entry.id, entry.title);
+                }
+                Ok(())
+            }
+            Err(error) => background_error(json, image::ImageError::Storage(error)),
+        },
+        BackgroundCommands::Delete { id, json } => match store.delete(&id) {
+            Ok(entry) => {
+                if json {
+                    // 删除后 PNG 已经不在了，路径仍然原样给出：调用方要的是「删掉了哪一条」。
+                    let response = image_machine::BackgroundEntryResponse::new(
+                        "background_delete",
+                        &entry,
+                        store.file_path(&entry),
+                    );
+                    println!("{}", serde_json::to_string(&response)?);
+                } else {
+                    println!("已删除：{}（{}）", entry.title, entry.id);
+                }
+                Ok(())
+            }
+            Err(error) => background_error(json, image::ImageError::Storage(error)),
+        },
+        BackgroundCommands::Reanalyze { id, json } => {
+            let entry = match store.get(&id) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    return background_error(
+                        json,
+                        image::ImageError::Storage(image::CatalogError::NotFound { id }),
+                    )
+                }
+                Err(error) => return background_error(json, image::ImageError::Storage(error)),
+            };
+            let path = store.file_path(&entry);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return background_error(
+                        json,
+                        image::ImageError::Storage(image::CatalogError::Unavailable {
+                            path: path.display().to_string(),
+                            message: error.to_string(),
+                        }),
+                    )
+                }
+            };
+            let analysis = match image::analyze_png(&bytes) {
+                Ok(analysis) => analysis,
+                Err(error) => return background_error(json, error),
+            };
+            let updated = match store.apply_analysis(&id, &analysis) {
+                Ok(updated) => updated,
+                Err(error) => return background_error(json, image::ImageError::Storage(error)),
+            };
+            if json {
+                let response = image_machine::BackgroundEntryResponse::new(
+                    "background_reanalyze",
+                    &updated,
+                    path,
+                );
+                println!("{}", serde_json::to_string(&response)?);
+            } else {
+                println!(
+                    "已重算：{}（{}）文字色 {} · 蒙层 {:.2} · 最差对比度 {:.1}",
+                    updated.title,
+                    updated.id,
+                    updated.text_color,
+                    updated.scrim,
+                    updated.min_contrast
+                );
+                if analysis.is_heavy_scrim() {
+                    println!("注意：需要 {:.2} 的蒙层才能达标，画面会被明显洗掉，建议换一张或改用纹理模式。", analysis.scrim);
+                }
+            }
+            Ok(())
+        }
+        BackgroundCommands::Analyze { path, json } => {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| anyhow::anyhow!("无法读取 {}: {error}", path.display()))?;
+            let analysis =
+                image::analyze_png(&bytes).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            if json {
+                let response = image_machine::BackgroundAnalyzeResponse {
+                    schema_version: apple_books_exporter::SCHEMA_VERSION,
+                    text_color: image::catalog::hex_color(analysis.text_color),
+                    scrim: analysis.scrim,
+                    min_contrast: analysis.min_contrast,
+                    meets_contract: analysis.meets_contract(),
+                    regions: analysis
+                        .regions
+                        .iter()
+                        .map(|region| image_machine::RegionDto {
+                            name: region.name.to_string(),
+                            min_contrast: region.min_contrast,
+                        })
+                        .collect(),
+                };
+                println!("{}", serde_json::to_string(&response)?);
+            } else {
+                println!(
+                    "文字色 {} · 蒙层 {:.2}",
+                    image::catalog::hex_color(analysis.text_color),
+                    analysis.scrim
+                );
+                for region in &analysis.regions {
+                    println!("  {}  最差对比度 {:.2}", region.name, region.min_contrast);
+                }
+                println!(
+                    "结论：{}",
+                    if analysis.meets_contract() {
+                        "达到 4.5 阈值"
+                    } else {
+                        "未达 4.5 阈值，正文会不好读"
+                    }
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 提示整句中文会把模型带进「卡片样机」模式（实测过）。
+fn warn_if_cjk(prompt: &str) {
+    use apple_books_exporter::background::prompt::contains_cjk;
+    if contains_cjk(prompt) {
+        eprintln!(
+            "提示：提示词含中文。实测整句中文会让模型画出假汉字与卡片边框，建议改成英文描述。"
+        );
+    }
+}
+
+/// 背景命令失败出口：`--json` 走 Machine JSON（stderr），否则交给 anyhow（`Error: …`）。
+fn background_error(
+    json: bool,
+    error: apple_books_exporter::background::ImageError,
+) -> anyhow::Result<()> {
+    if json {
+        finish_machine(Err(
+            apple_books_exporter::background::machine::error_response(&error),
+        ));
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(error.to_string()))
     }
 }

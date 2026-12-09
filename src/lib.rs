@@ -1,5 +1,6 @@
 //! Apple Books Exporter - Library
 
+pub mod background;
 pub mod cache;
 pub mod card;
 pub mod cfi;

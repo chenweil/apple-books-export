@@ -6,6 +6,33 @@
 
 ## Unreleased
 
+### 分享卡片背景图：可用 MiniMax-H3-Image 生成
+
+分享卡片的背景原本只有十二张打包素材。现在可以用 **MiniMax-H3-Image** 现场生成，
+落到本机背景库供编辑器选用：
+
+```bash
+apple-books-exporter background generate --style paper --mode texture --title "纸纹"
+apple-books-exporter background list
+```
+
+- 两条通道：**魔搭 API-Inference**（异步任务，魔粒额度）与 **MiniMax 开放平台**
+  （同步，按量计费）。密钥分别读 `MODELSCOPE_API_KEY` 与 `MINIMAX_IMAGE_API_KEY`，
+  AppKit 从钥匙串注入；
+- 请求尺寸固定 `1536x2048`：魔搭对每边限制 `[64, 2048]`，这是 3:4 的上限；落盘前缩到
+  画布 1200×1600，两条通道的产物因此可以直接比对；
+- **同提示词命中缓存**（键为通道 + 模型 + 尺寸 + 模式 + 提示词的哈希），不重复计费；
+- **失败不自动重试**：两个接口都不幂等，超时后供应商可能已出图并计费。失败分类里
+  `details.unknown_result` 就是用来提示这一点的；
+- 生成后自动测量可读性：三个安全区采样瓦片，给出文字色与蒙层不透明度；蒙层不写进
+  PNG，换模板或改算法都能重算（`background reanalyze`）；
+- 提示词模板为英文并强制 `no text / no card / no poster`：实测整句中文会让模型画成
+  「卡片样机」并生成假汉字；
+- 新增稳定错误码 `IMAGE_AUTH_FAILED`、`IMAGE_RATE_LIMITED`、`IMAGE_QUOTA_EXHAUSTED`、
+  `IMAGE_REJECTED`、`IMAGE_TIMEOUT`、`IMAGE_PROVIDER_FAILED`，并由
+  `tests/background_cli.rs` 锁住信封形状与密钥不外泄；
+- 取舍与实测数据见 `docs/adr/0013-ai-background-generation.md`。
+
 ### 语音：新增 MiniMax 渠道，SenseAudio 保留
 
 SenseAudio 服务异常后，语音生成需要一个可切换的备选渠道。现在支持

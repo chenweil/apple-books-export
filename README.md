@@ -222,6 +222,8 @@ clip——改了音色或任一音调参数就是另一条、另一次计费—�
   取舍见 [ADR 0010](docs/adr/0010-second-speech-provider-and-credential-selection.md)
   与 [ADR 0011](docs/adr/0011-third-speech-provider-fish-audio.md)，
   供应商侧规则见 [ADR 0007](docs/adr/0007-annotation-speech-generation-boundary.md)；
+- 朗读控制标记（Delivery Cue）见
+  [ADR 0012](docs/adr/0012-delivery-cues.md)：标记只改变那一句的读法，不改写原文；
 - `speech export` 的全部参数都跟随 CLI 契约，图形界面不另立一套规则。
 
 > AppKit 语音路径的自动化覆盖仍是 mock：真实供应商验收是显式的本地 opt-in smoke，
@@ -290,6 +292,8 @@ runner 或交叉编译，且产物未经运行验证，归入 issue #45。
 | `speech cache status` | 是 | 否 | 否 | 否（只读） |
 | `speech cache clear` | 是 | 否 | 否 | 是（应用缓存目录） |
 | `speech history clear` | 是 | 否 | 否 | 是（attempt 元数据） |
+| `background generate` | 是 | 是（图片通道） | **是** | 是（仅应用背景库目录） |
+| `background prompt`、`list`、`rename`、`delete`、`reanalyze`、`analyze` | 是 | 否 | 否 | `rename`/`delete`/`reanalyze` 写背景库索引，其余只读 |
 
 「写入用户文件」指写入你可见的文件系统位置，**包含应用自己的状态目录**
 （`~/Library/Application Support/books-exporter/`）。几个容易被误判为只读的命令：
@@ -359,6 +363,49 @@ apple-books-exporter card 1 --all
 # 指定样式
 apple-books-exporter card 1 --all --style dark  # dark/light/minimal
 ```
+
+### 生成分享卡片背景图（唯一会产生图片费用的操作）
+
+用 MiniMax-H3-Image 生成背景图，落到本机背景库
+（`~/Library/Application Support/books-exporter/backgrounds/`），供 AppKit 分享卡片编辑器选用。
+两条通道：**魔搭 API-Inference**（异步任务，免费额度走魔粒）与 **MiniMax 开放平台**（同步，按量计费）。
+
+```bash
+# 看提示词（不联网）
+apple-books-exporter background prompt --style paper --mode texture
+
+# 生成一张纸纹背景（默认走魔搭，密钥从环境变量读）
+apple-books-exporter background generate --style paper --mode texture --title "纸纹"
+
+# 换通道与模式
+apple-books-exporter background generate --provider minimax --mode illustration --style night
+
+# 管理本地背景库
+apple-books-exporter background list
+apple-books-exporter background rename <id> "新名字"
+apple-books-exporter background delete <id>
+
+# 按当前算法重算可读性（只读本地 PNG，不联网、不计费）
+apple-books-exporter background reanalyze <id>
+
+# 分析任意一张 PNG 的安全区对比度
+apple-books-exporter background analyze ./some.png
+```
+
+- 密钥环境变量：`MODELSCOPE_API_KEY`、`MINIMAX_IMAGE_API_KEY`（缺省回落到语音的
+  `MINIMAX_API_KEY`）。AppKit 从钥匙串注入，CLI 从不打印它们；
+- **同一句提示词第二次生成命中缓存，不发请求、不计费**。缓存键是「通道 + 模型 + 尺寸 +
+  模式 + 提示词」的哈希；
+- **失败不自动重试**：两个接口都不幂等，超时后供应商可能已经出图并计费。`--json` 失败时
+  `details.unknown_result` 为 `true` 就是在说这件事；
+- 请求尺寸固定 `1536x2048`：魔搭对每边限制 `[64, 2048]`，这是 3:4 在该限制下的最大值，
+  落盘前会缩到画布 1200×1600；
+- 生成图会被自动测量可读性：给出文字色与蒙层不透明度，并记录三个安全区的最差对比度。
+  `scrim` 超过 0.35 会被标成「偏重」，CLI 会提示换一张或改用纹理模式；
+- 提示词**建议英文**：实测整句中文会让模型画成「卡片样机」并在下方生成假汉字，
+  模板因此强制 `no text / no card / no poster` 并说明是 full-bleed 背景。
+
+取舍与实测数据见 [ADR 0013](docs/adr/0013-ai-background-generation.md)。
 
 ### 语音 Voice Profile
 
