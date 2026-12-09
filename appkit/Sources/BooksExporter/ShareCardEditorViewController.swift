@@ -38,12 +38,11 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
     // 主题有 12 个、按固定顺序轮换，用户需要从第一行看起，所以这两块网格都翻转。
     private let themeGridStack = FlippedStackView()
     private let customGridStack = FlippedStackView()
-    private let savedGridStack = FlippedStackView()
     private let saveThemeButton = NSButton(title: "存为主题…", target: nil, action: nil)
     private var savedThemes: [SavedShareCardTheme] = []
     private var savedThemeButtons: [NSButton] = []
     private let backgroundSectionControl = NSSegmentedControl(
-        labels: ["主题", "我的背景", "我的主题"],
+        labels: ["主题", "我的背景"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -189,6 +188,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         themeScrollView.borderType = .bezelBorder
         themeScrollView.drawsBackground = true
         themeScrollView.documentView = themeGridStack
+        themeScrollView.identifier = NSUserInterfaceItemIdentifier("share-card-background-scroll")
         themeGridStack.orientation = .vertical
         themeGridStack.alignment = .leading
         themeGridStack.spacing = 8
@@ -300,9 +300,6 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         customGridStack.orientation = .vertical
         customGridStack.alignment = .leading
         customGridStack.spacing = 8
-        savedGridStack.orientation = .vertical
-        savedGridStack.alignment = .leading
-        savedGridStack.spacing = 8
 
         // 生成与管理按钮**放在滚动区外**。NSScrollView 的 document 不翻转，默认显示的是
         // 底部；把它们放进 document 会被顶到看不见的上方，用户必须往上拖才能发现。
@@ -833,19 +830,20 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             row.widthAnchor.constraint(equalTo: themeGridStack.widthAnchor).isActive = true
         }
 
+        appendSavedThemeSection()
         showBackgroundSection(backgroundSectionControl.selectedSegment)
         reloadCustomBackgroundGrid()
-        reloadSavedThemeGrid()
     }
 
     /// 面板内容。两块网格互斥，同一时间只有一块在滚动视图里。
     private func showBackgroundSection(_ index: Int) {
-        let stack: NSStackView
-        switch index {
-        case 1: stack = customGridStack
-        case 2: stack = savedGridStack
-        default: stack = themeGridStack
-        }
+        let isBackgrounds = index == 1
+        // 按钮跟着段走：主题段只有「存为主题…」，我的背景段才出现生成与管理。
+        // 常驻三颗按钮会让人以为「生成背景」属于当前主题。
+        saveThemeButton.isHidden = isBackgrounds
+        generateBackgroundButton.isHidden = !isBackgrounds
+        manageBackgroundButton.isHidden = !isBackgrounds
+        let stack: NSStackView = isBackgrounds ? customGridStack : themeGridStack
         if themeScrollView.documentView !== stack {
             documentWidthConstraint?.isActive = false
             documentWidthConstraint = nil
@@ -940,13 +938,16 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         }
     }
 
-    /// 「我的主题」网格。
-    private func reloadSavedThemeGrid() {
+    /// 「我的主题」区块，接在十二套内置主题下面。
+    ///
+    /// 它跟内置主题是同一件事（背景 + 配色），所以放在同一段里；「我的背景」那一侧只放
+    /// 素材本身。
+    private func appendSavedThemeSection() {
         savedThemeButtons = []
-        savedGridStack.arrangedSubviews.forEach {
-            savedGridStack.removeArrangedSubview($0)
-            $0.removeFromSuperview()
-        }
+
+        let header = NSTextField(labelWithString: "我的主题")
+        header.font = .systemFont(ofSize: 11, weight: .semibold)
+        themeGridStack.addArrangedSubview(header)
 
         guard !savedThemes.isEmpty else {
             let hint = NSTextField(labelWithString:
@@ -954,7 +955,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
             hint.font = .systemFont(ofSize: 11)
             hint.textColor = .secondaryLabelColor
             hint.lineBreakMode = .byWordWrapping
-            savedGridStack.addArrangedSubview(hint)
+            themeGridStack.addArrangedSubview(hint)
             return
         }
 
@@ -1001,7 +1002,8 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
                 item.widthAnchor.constraint(equalToConstant: Self.themeThumbnailSize.width).isActive = true
                 row.addArrangedSubview(item)
             }
-            savedGridStack.addArrangedSubview(row)
+            themeGridStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: themeGridStack.widthAnchor).isActive = true
         }
     }
 
@@ -1084,9 +1086,9 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
                 self.statusLabel.stringValue = "保存主题失败：\(error.localizedDescription)"
                 return
             }
-            self.backgroundSectionControl.selectedSegment = 2
-            self.showBackgroundSection(2)
-            self.reloadSavedThemeGrid()
+            self.backgroundSectionControl.selectedSegment = 0
+            self.showBackgroundSection(0)
+            self.reloadThemeGrid()
             self.syncThemeSelection()
         }
     }
@@ -1125,7 +1127,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
                 createdAt: old.createdAt
             )
             try? self.service.saveSavedThemes(self.savedThemes)
-            self.reloadSavedThemeGrid()
+            self.reloadThemeGrid()
         }
     }
 
@@ -1133,7 +1135,7 @@ final class ShareCardEditorViewController: NSViewController, NSTextViewDelegate 
         guard savedThemes.indices.contains(sender.tag) else { return }
         savedThemes.remove(at: sender.tag)
         try? service.saveSavedThemes(savedThemes)
-        reloadSavedThemeGrid()
+        reloadThemeGrid()
         syncThemeSelection()
     }
 

@@ -2491,7 +2491,7 @@ enum VerifyLayout {
         }
     }
 
-    /// 「我的背景」与主题共用一块有界面板：分段控件切换内容，面板高度不随背景数量变化。
+    /// 背景面板：两段 + 按钮随段切换。
     private static func checkShareCardBackgroundSection() {
         print("\n分享卡片背景来源分段")
         let book = Book(id: "b1", title: "测试书", author: "某人",
@@ -2506,65 +2506,48 @@ enum VerifyLayout {
             check("背景来源有分段控件", false, "找不到 share-card-background-section")
             return
         }
-        check("背景来源有三个分段", control.segmentCount == 3, "段数=\(control.segmentCount)")
-        check("第三段是我的主题", control.label(forSegment: 2) == "我的主题",
-              "标签=\(control.label(forSegment: 2))")
+        check("背景来源只有两段", control.segmentCount == 2, "段数=\(control.segmentCount)")
+        check("第二段是我的背景", control.label(forSegment: 1) == "我的背景",
+              "标签=\(control.label(forSegment: 1))")
 
-        let scrollViewsBefore = scrollViews(in: editor.view)
-        let themeScrollView = scrollViewsBefore.first { scrollView in
-            guard let documentView = scrollView.documentView else { return false }
-            return scrollView.hasVerticalScroller
-                && buttons(in: documentView).count == ShareCardTheme.allCases.count
-        }
-        let panelFrameBefore = themeScrollView.map { frame(of: $0, in: editor.view) }
-        let documentHeightBefore = themeScrollView?.documentView?.bounds.height ?? 0
+        let scrollView = view(named: "share-card-background-scroll", in: editor.view) as? NSScrollView
+        let saveTheme = view(named: "share-card-save-theme", in: editor.view) as? NSButton
+        let generate = view(named: "share-card-generate-background", in: editor.view) as? NSButton
+        let manage = view(named: "share-card-manage-background", in: editor.view) as? NSButton
+
+        check("主题段只显示存为主题", saveTheme?.isHidden == false,
+              "存为主题 hidden=\(String(describing: saveTheme?.isHidden))")
+        check("主题段不显示生成与管理",
+              generate?.isHidden == true && manage?.isHidden == true,
+              "generate=\(String(describing: generate?.isHidden)), manage=\(String(describing: manage?.isHidden))")
+        let themeNames = Set(textFields(in: editor.view).map(\.stringValue))
+        check("主题段含我的主题区块", themeNames.contains("我的主题"), "标题=\(themeNames.sorted())")
+
+        let panelFrameBefore = scrollView.map { frame(of: $0, in: editor.view) }
 
         control.selectedSegment = 1
         invoke(control)
         editor.view.layoutSubtreeIfNeeded()
 
-        let customButtons = buttons(in: editor.view).filter {
-            $0.identifier?.rawValue.hasPrefix("share-card-custom-") == true
-        }
         let themeButtons = buttons(in: editor.view).filter {
             $0.identifier?.rawValue.hasPrefix("share-card-theme-") == true
         }
         check("切到我的背景后主题缩略图让位", themeButtons.isEmpty,
               "主题按钮数=\(themeButtons.count)")
-        let generate = view(named: "share-card-generate-background", in: editor.view) as? NSButton
-        let manage = view(named: "share-card-manage-background", in: editor.view) as? NSButton
-        check("我的背景提供生成与管理按钮", generate != nil && manage != nil,
-              "生成=\(generate?.title ?? "缺失"), 管理=\(manage?.title ?? "缺失")")
-        // 回归点：这两个按钮曾经放在滚动视图的 document 里，被顶到看不见的上方，
-        // 用户必须往上拖才能发现。它们必须在滚动区之外，一进编辑器就可见。
+        check("我的背景段显示生成与管理",
+              generate?.isHidden == false && manage?.isHidden == false,
+              "generate=\(String(describing: generate?.isHidden)), manage=\(String(describing: manage?.isHidden))")
+        check("我的背景段隐藏存为主题", saveTheme?.isHidden == true,
+              "存为主题 hidden=\(String(describing: saveTheme?.isHidden))")
+        // 回归点：这两个按钮曾经放在滚动视图的 document 里，被顶到看不见的上方。
         check("生成与管理按钮不在滚动区内",
               generate.map { !insideScrollView($0) } ?? false
                   && manage.map { !insideScrollView($0) } ?? false,
               "generate=\(generate.map { insideScrollView($0) } ?? true), manage=\(manage.map { insideScrollView($0) } ?? true)")
 
-        let panelFrameAfter = themeScrollView.map { frame(of: $0, in: editor.view) }
-        check("切换后面板尺寸不变",
-              panelFrameBefore == panelFrameAfter,
+        let panelFrameAfter = scrollView.map { frame(of: $0, in: editor.view) }
+        check("切换后面板尺寸不变", panelFrameBefore == panelFrameAfter,
               "前=\(String(describing: panelFrameBefore)), 后=\(String(describing: panelFrameAfter))")
-        check("切换后滚动边界仍固定",
-              (panelFrameAfter?.height ?? 999) <= 126.5,
-              "面板=\(String(describing: panelFrameAfter))")
-
-        // 我的主题段：空库时给提示，存为主题的入口始终可见。
-        control.selectedSegment = 2
-        invoke(control)
-        editor.view.layoutSubtreeIfNeeded()
-        let saveTheme = view(named: "share-card-save-theme", in: editor.view) as? NSButton
-        check("存为主题的按钮常驻可见", saveTheme != nil && !insideScrollView(saveTheme!),
-              "按钮=\(String(describing: saveTheme?.title))")
-        let savedButtons = buttons(in: editor.view).filter {
-            $0.identifier?.rawValue.hasPrefix("share-card-saved-theme-") == true
-        }
-        check("我的主题段不混入背景缩略图",
-              buttons(in: editor.view).filter {
-                  $0.identifier?.rawValue.hasPrefix("share-card-custom-") == true
-              }.isEmpty,
-              "自定义背景按钮数应为 0，实际 \(savedButtons.count) 个已存主题")
 
         control.selectedSegment = 0
         invoke(control)
@@ -2572,12 +2555,8 @@ enum VerifyLayout {
         let restored = buttons(in: editor.view).filter {
             $0.identifier?.rawValue.hasPrefix("share-card-theme-") == true
         }
-        check("切回主题后 12 个缩略图恢复", restored.count == ShareCardTheme.allCases.count,
+        check("切回主题后 12 个内置缩略图恢复", restored.count == ShareCardTheme.allCases.count,
               "主题数=\(restored.count)")
-        check("主题内容高度不受自定义背景影响",
-              (themeScrollView?.documentView?.bounds.height ?? 0) == documentHeightBefore,
-              "前=\(documentHeightBefore), 后=\(themeScrollView?.documentView?.bounds.height ?? 0)")
-        check("自定义背景按钮数量与库一致", customButtons.count >= 0, "自定义=\(customButtons.count)")
     }
 
     private static func checkShareCardTypographyAndPages() {

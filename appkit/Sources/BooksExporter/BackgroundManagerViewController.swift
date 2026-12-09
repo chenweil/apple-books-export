@@ -249,7 +249,19 @@ final class BackgroundManagerViewController: NSViewController, NSTableViewDataSo
     }
 
     @objc private func close() {
-        dismiss(self)
+        closeSheet()
+    }
+
+    private func closeSheet() {
+        if let presentingViewController {
+            presentingViewController.dismiss(self)
+        } else {
+            view.window?.close()
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        close()
     }
 
     private func present(error: Error) {

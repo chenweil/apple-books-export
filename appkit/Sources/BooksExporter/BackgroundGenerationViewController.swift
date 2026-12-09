@@ -72,15 +72,34 @@ final class BackgroundGenerationViewController: NSViewController {
         hint.maximumNumberOfLines = 2
         hint.preferredMaxLayoutWidth = 580
 
+        // NSTextView 放进 NSScrollView 必须自己配尺寸与换行：不配就是零尺寸，
+        // 表现是「框在那儿，但文字永远看不见」。
+        promptTextView.minSize = NSSize(width: 0, height: 0)
+        promptTextView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        promptTextView.isVerticallyResizable = true
+        promptTextView.isHorizontallyResizable = false
+        promptTextView.autoresizingMask = [.width]
+        promptTextView.textContainer?.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        promptTextView.textContainer?.widthTracksTextView = true
+        promptTextView.isRichText = false
+        promptTextView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        promptTextView.textColor = .labelColor
+        promptTextView.drawsBackground = true
+        promptTextView.backgroundColor = .textBackgroundColor
+        promptTextView.isAutomaticQuoteSubstitutionEnabled = false
+        promptTextView.setAccessibilityLabel("提示词")
+        promptTextView.textContainerInset = NSSize(width: 6, height: 6)
+
         promptScrollView.documentView = promptTextView
         promptScrollView.hasVerticalScroller = true
         promptScrollView.borderType = .bezelBorder
         promptScrollView.translatesAutoresizingMaskIntoConstraints = false
-        promptTextView.isRichText = false
-        promptTextView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        promptTextView.isAutomaticQuoteSubstitutionEnabled = false
-        promptTextView.setAccessibilityLabel("提示词")
-        promptTextView.textContainerInset = NSSize(width: 6, height: 6)
 
         for (index, style) in Self.styles.enumerated() {
             stylePopup.addItem(withTitle: style.name)
@@ -170,6 +189,8 @@ final class BackgroundGenerationViewController: NSViewController {
         ])
 
         view = root
+        // 初始态就走一次：取消按钮在未生成时叫「关闭」，不该显示成「停止等待」。
+        setGenerating(false)
     }
 
     override func viewDidAppear() {
@@ -299,8 +320,25 @@ final class BackgroundGenerationViewController: NSViewController {
             setGenerating(false)
             statusLabel.stringValue = "已停止等待。供应商侧任务可能仍在进行并计费，重新生成会再次计费。"
         } else {
-            dismiss(self)
+            closeSheet()
         }
+    }
+
+    /// 真正的出口。
+    ///
+    /// `dismiss(self)` 在 `presentAsSheet` 场景下不可靠；仓库里语音面板用的就是
+    /// `presentingViewController?.dismiss(self)`，拿不到再退回关窗。
+    private func closeSheet() {
+        if let presentingViewController {
+            presentingViewController.dismiss(self)
+        } else {
+            view.window?.close()
+        }
+    }
+
+    /// Escape 关闭，与其它 sheet 一致。
+    override func cancelOperation(_ sender: Any?) {
+        cancelOrClose()
     }
 
     private func setGenerating(_ generating: Bool) {
